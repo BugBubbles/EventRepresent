@@ -1,0 +1,13 @@
+dataset:
+  root: /home/temp/EBMV2026/gen1
+  split: train
+  sensor_hw: [240, 304]
+  min_events: 4096
+  max_events: 30000
+  window_stride_events: 30000
+  cache_dir: .cache/gen1_indices
+  cache_indices: true
+  augment:
+    horizontal_flip: 0.5
+    time_scale: [0.9, 1.1]
+    visible_event_drop: [0.1, 0.05]
