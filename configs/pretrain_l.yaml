@@ -2,8 +2,6 @@ defaults:
   backbone: configs/backbone_v1.yaml
   dataset: configs/dataset_gen1.yaml
 training:
-  epochs: 300
-  effective_batch_size: 8
   micro_batch_size: 1
   num_workers: 8
   prefetch_factor: 4
@@ -15,15 +13,17 @@ training:
   min_lr: 1.0e-6
   precision: bf16
   grad_clip: 1.0
-  checkpoint_every: 5000
-  validation_every_epochs: 5
-  log_dir: runs/pretrain_v1
+  total_steps: 4000000
+  log_every_steps: 10
+  validation_every_steps: 5000
+  validation_batches: 20
+  checkpoint_every_steps: 5000
+  motion_freeze_steps: 133333
+  profile_every_steps: 100
+  log_dir: runs/pretrain_l
 ssl:
   voxel_px: 16
   future_bins: 8
   patch_size: 16
   mask_ratio: 0.5
   tespec_bins: 16
-motion:
-  radius_px: 32.0
-  freeze_epochs: 10

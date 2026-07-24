@@ -94,21 +94,13 @@ class EventBackbone(nn.Module):
             z = []
             for i in range(16):
                 a = x[s:e][bins == i]
-                z.append(
-                    torch.cat(
-                        (
-                            a.mean(0) if len(a) else x.new_zeros(self.dim),
-                            a.max(0).values if len(a) else x.new_zeros(self.dim),
-                            x.new_tensor([float(len(a))]).log1p(),
-                        )
-                    )
-                )
+                z.append(torch.cat((a.mean(0) if len(a) else x.new_zeros(self.dim), a.max(0).values if len(a) else x.new_zeros(self.dim), x.new_tensor([float(len(a))]).log1p())))
             result.append(self.pool_proj(torch.stack(z)))
         return torch.stack(result)
 
-    def forward(self, events, event_ptr, window_start_times, window_end_times, sensor_shapes):
+    def forward(self, events, event_ptr, window_start_times, window_end_times, sensor_shapes, profiler=None):
         coords = self.normalize(events, event_ptr, window_start_times, window_end_times, sensor_shapes).float()
-        tree = build_kd_forest(coords, event_ptr)
+        with (profiler.scope("backbone/kd_build", events.device) if profiler else __import__('contextlib').nullcontext()): tree = build_kd_forest(coords, event_ptr)
         x = self.embed(coords, events[:, 3:4]); z = self.latents[None].expand(len(window_start_times), -1, -1)
         fs = []
         zs = []
@@ -122,13 +114,13 @@ class EventBackbone(nn.Module):
             for layer in self.layers[
                 stage * self.layers_per_stage : (stage + 1) * self.layers_per_stage
             ]:
-                x, r, empty = layer(x, coords, event_ptr, tree)
+                with (profiler.scope("backbone/local_dga", events.device) if profiler else __import__('contextlib').nullcontext()): x, r, empty = layer(x, coords, event_ptr, tree)
                 regs["offset_mag"] = regs["offset_mag"] + r["offset_mag"]
                 regs["kernel_repulsion"] = (
                     regs["kernel_repulsion"] + r["kernel_repulsion"]
                 )
                 regs["empty_sample_ratio"] = regs["empty_sample_ratio"] + empty
-            x, z = self.global_blocks[stage](x, z, event_ptr)
+            with (profiler.scope("backbone/global_latent", events.device) if profiler else __import__('contextlib').nullcontext()): x, z = self.global_blocks[stage](x, z, event_ptr)
             fs.append(x)
             zs.append(z)
             ts.append(self._pool(x, coords, event_ptr, window_start_times, window_end_times))

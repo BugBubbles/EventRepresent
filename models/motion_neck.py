@@ -42,9 +42,12 @@ class MotionPyramidNeck(nn.Module):
         self.stem = nn.ModuleList([BasicStem(dim) for _ in scales])
         self.fuse = nn.ModuleList([nn.Conv2d(dim, dim, 3, 1, 1) for _ in scales[:-1]])
 
-    def forward(self, out, t0, t1, hw, epoch=0):
+    def forward(self, out, t0, t1, hw, training_step=0, freeze_steps=133333):
         f = out.event_features[-1]
-        vel = self.motion(f) * self.radius if epoch >= 10 else f.new_zeros((len(f), 2))
+        # Keep the frozen head in the autograd graph so DDP can reduce its
+        # zero gradients; the output remains exactly zero before unfreezing.
+        predicted_velocity = self.motion(f) * self.radius
+        vel = predicted_velocity if training_step >= freeze_steps else predicted_velocity * 0.0
         dt = []
         for b in range(len(t0)):
             s, e = int(out.event_ptr[b]), int(out.event_ptr[b + 1])
