@@ -22,8 +22,13 @@ class PackedBatch:
 
 def packed_collate(samples: List[dict]) -> PackedBatch:
     sample_events = [sample["events"] for sample in samples]
-    event_counts = torch.tensor([events.shape[0] for events in sample_events], dtype=torch.long)
+    event_counts = torch.tensor(
+        [events.shape[0] for events in sample_events], dtype=torch.long
+    )
     return PackedBatch(
-        torch.cat(sample_events, 0), torch.cat([torch.zeros(1, dtype=torch.long), event_counts.cumsum(0)]),
-        torch.tensor([sample["t0"] for sample in samples], dtype=torch.float32), torch.tensor([sample["t1"] for sample in samples], dtype=torch.float32), torch.tensor([sample["hw"] for sample in samples], dtype=torch.long),
+        torch.cat(sample_events, 0),
+        torch.cat([torch.zeros(1, dtype=torch.long), event_counts.cumsum(0)]),
+        torch.tensor([sample["t0"] for sample in samples], dtype=torch.float32),
+        torch.tensor([sample["t1"] for sample in samples], dtype=torch.float32),
+        torch.tensor([sample["hw"] for sample in samples], dtype=torch.long),
     )

@@ -7,6 +7,20 @@ from .latent_global_attention import GlobalLatentBlock
 from ops.reference import build_kd_forest
 
 
+class DropPath(nn.Module):
+    def __init__(self, probability=0.0):
+        super().__init__()
+        self.probability = float(probability)
+
+    def forward(self, value):
+        if not self.training or self.probability == 0:
+            return value
+        keep = 1.0 - self.probability
+        shape = (value.shape[0],) + (1,) * (value.ndim - 1)
+        mask = value.new_empty(shape).bernoulli_(keep)
+        return value * mask / keep
+
+
 @dataclass
 class BackboneOutput:
     event_features: list
@@ -19,11 +33,12 @@ class BackboneOutput:
 
 
 class LocalLayer(nn.Module):
-    def __init__(self, dim, heads, cfg, drop):
+    def __init__(self, dim, heads, cfg, drop, drop_path=0.0):
         super().__init__()
         self.n1 = nn.LayerNorm(dim)
         self.attn = DGA(dim, heads, **cfg)
         self.n2 = nn.LayerNorm(dim)
+        self.drop_path = DropPath(drop_path)
         self.ff = nn.Sequential(
             nn.Linear(dim, dim * 2),
             nn.GELU(),
@@ -33,8 +48,12 @@ class LocalLayer(nn.Module):
 
     def forward(self, event_features, normalized_coordinates, event_ptr, kd_forest=None):
         attention_update, layer_regularizers, empty_sample_ratio = self.attn(self.n1(event_features), normalized_coordinates, event_ptr, kd_forest)
-        updated_features = event_features + attention_update
-        return updated_features + self.ff(self.n2(updated_features)), layer_regularizers, empty_sample_ratio
+        updated_features = event_features + self.drop_path(attention_update)
+        return (
+            updated_features + self.drop_path(self.ff(self.n2(updated_features))),
+            layer_regularizers,
+            empty_sample_ratio,
+        )
 
 
 class EventBackbone(nn.Module):
@@ -46,6 +65,7 @@ class EventBackbone(nn.Module):
         sampling=None,
         latent_tokens=64,
         dropout=0.1,
+        stochastic_depth_max=0.0,
     ):
         super().__init__()
         self.embed = EventEmbedding(dim)
@@ -69,9 +89,13 @@ class EventBackbone(nn.Module):
                 d=sampling_parameters["d"], l=sampling_parameters["l"], base=sampling_parameters["base_radius"][stage], delta=sampling_parameters["delta_radius"][stage], support=sampling_parameters["support_radius"][stage], sigma=sampling_parameters["sigma"][stage],
                 dropout=dropout,
             )
-            self.layers.extend(
-                [LocalLayer(dim, heads, cfg, dropout) for _ in range(layers_per_stage)]
-            )
+            for layer_in_stage in range(layers_per_stage):
+                layer_index = stage * layers_per_stage + layer_in_stage
+                total_layers = 4 * layers_per_stage
+                drop_path = stochastic_depth_max * layer_index / max(1, total_layers - 1)
+                self.layers.append(
+                    LocalLayer(dim, heads, cfg, dropout, drop_path)
+                )
         self.latents = nn.Parameter(torch.randn(latent_tokens, dim) * 0.02)
         self.pool_proj = nn.Linear(dim * 2 + 1, dim)
         self.dim = dim
@@ -101,7 +125,10 @@ class EventBackbone(nn.Module):
     def forward(self, events, event_ptr, window_start_times, window_end_times, sensor_shapes, profiler=None):
         coords = self.normalize(events, event_ptr, window_start_times, window_end_times, sensor_shapes).float()
         with (profiler.scope("backbone/kd_build", events.device) if profiler else __import__('contextlib').nullcontext()): tree = build_kd_forest(coords, event_ptr)
-        x = self.embed(coords, events[:, 3:4]); z = self.latents[None].expand(len(window_start_times), -1, -1)
+        x = self.embed(coords, events[:, 3:4])
+        z = self.latents.to(x.dtype)[None].expand(
+            len(window_start_times), -1, -1
+        )
         fs = []
         zs = []
         ts = []

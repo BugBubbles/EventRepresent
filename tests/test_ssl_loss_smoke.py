@@ -1,10 +1,7 @@
 import torch
-from losses import (
-    SelfSupervisedCriterion,
-    build_future_voxel_targets,
-    build_pseudo_gray_targets,
-)
+from losses import SelfSupervisedCriterion, build_future_voxel_targets
 from models import EventSSLModel
+from strategies import build_dynamic_image_targets, random_patch_mask
 
 
 def test_self_supervised_loss_backward():
@@ -14,7 +11,7 @@ def test_self_supervised_loss_backward():
     full_events = torch.cat(
         (
             torch.rand(total_events, 2, device=device)
-            * torch.tensor([303, 239], device=device),
+            * torch.tensor([63, 63], device=device),
             torch.linspace(0, 100, total_events, device=device)[:, None],
             torch.where(torch.rand(total_events, 1, device=device) > 0.5, 1.0, -1.0),
         ),
@@ -27,12 +24,25 @@ def test_self_supervised_loss_backward():
     future_ptr = torch.tensor([0, total_events - visible_count], device=device)
     start_time = torch.tensor([0.0], device=device)
     end_time = torch.tensor([100.0], device=device)
-    sensor_shapes = torch.tensor([[240, 304]], device=device)
-    model = EventSSLModel().to(device)
+    sensor_shapes = torch.tensor([[64, 64]], device=device)
+    model = EventSSLModel(
+        embed_dim=32,
+        num_heads=4,
+        layers_per_stage=1,
+        latent_tokens=8,
+        spatial_decoder_layers=1,
+        spatial_sampling_points=4,
+    ).to(device)
     criterion = SelfSupervisedCriterion()
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
     output = model(
-        visible_events, visible_ptr, start_time, end_time, sensor_shapes, run_neck=True
+        visible_events,
+        visible_ptr,
+        start_time,
+        end_time,
+        sensor_shapes,
+        run_neck=True,
+        patch_mask=random_patch_mask(1, 64, 64, 16, 0.5, device),
     )
     targets = build_future_voxel_targets(
         future_events,
@@ -41,14 +51,29 @@ def test_self_supervised_loss_backward():
         end_time,
         sensor_shapes,
     )
-    pseudo_gray = build_pseudo_gray_targets(
-        full_events, torch.tensor([0, total_events], device=device), sensor_shapes
+    dynamic_image = build_dynamic_image_targets(
+        full_events,
+        torch.tensor([0, total_events], device=device),
+        sensor_shapes,
+        timestamp_scale=1.0,
     )
     loss, terms = criterion(
-        output["voxel_predictions"], targets, output["pseudo_gray"], pseudo_gray
+        output["voxel_predictions"],
+        targets,
+        output["image_predictions"],
+        dynamic_image,
+        output["image_mask"],
+        patch_size=16,
     )
     optimizer.zero_grad()
     loss.backward()
+    missing_gradients = [
+        name
+        for name, parameter in model.named_parameters()
+        if parameter.requires_grad and parameter.grad is None
+    ]
+    assert not missing_gradients
+    assert model.backbone.pool_proj.weight.grad.abs().sum() > 0
     optimizer.step()
     assert torch.isfinite(loss)
     assert all(torch.isfinite(value) for value in terms.values())

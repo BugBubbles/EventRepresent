@@ -1,25 +1,78 @@
-# 事件流描述器设计
-输入N x 4 的事件流，首先将事件点坐标按分别按对应的时空位置归一化，首先以事件流的时空坐标(x, y, t)构建KD树，然后构建Deformable Graph Attention，其逻辑是：
-针对每个输入的节点node，利用节点的特征计算d个偏移坐标($\Delta x, \Delta y, \Delta t$)，然后查询KD树获取这d个偏移坐标的最近l个节点，将这l个节点对应特征加权求和为采样特征，以它们的特征进行交叉注意力机制（其中当前节点特征作查询值，其他节点特征作KV值），由此产生节点的输出特征。在第一层输入上，将时空坐标按(f(x), g(y), h(t), j(p))四个维度分别编码并投影作为N x C维度的输入，如此反复执行L层，并每隔一定层数处执行一次全局注意力，并输出最终特征(形状为N x C)。每执行一次全局注意力后，将当前特征输出记为F_i，一共输出S个F_i(S可取为4或者5，表示金字塔特征的层数)。这些输出的特征沿对应的时间维度池化可得到时间序列特征，可以用于计算与全局信息或时间序列有关的量。
+# EventRepresent / dst2
 
-利用输出的S个F_i，设定参考时间戳t_ref，然后计算所有事件节点到参考时间戳的\Delta t，并利用F_S(最后一层特征)回归预测每个事件节点的运动偏移量$u, v$，利用u\Delta t，v\Delta t叠加至事件点的原始空间坐标上，记为运动偏移事件坐标。将所有翘曲事件坐标和对应的特征按前向泼洒平铺至形状为 H/2^s x W/2^s x C的二维矩阵上，同时将对应金字塔层的其他特征内插，金字塔特征从第S层逐级向上融合（使用ResNet和CNN实现）产生尺度特征，得到S层金字塔特征。且这些特征的参考时间戳都是t_ref，可用于计算与空间有关的量。
+基于原始事件点的自监督事件描述器预训练工程。GEN1 事件先由局部可变形图注意力和全局 latent token 编码，再由 Motion Neck 构建二维多尺度特征；时间分支预测未来事件体素，空间分支以 TESPEC `DynamicImage` 为目标执行 masked autoencoding。
 
-## 偏移点采样逻辑
-加权采用KPConv 使用与核点距离有关的连续影响函数，在采样点处加权融合。当偏移点较大时，读出的特征使用一个全局共享的可学习空编码代替。
+详细说明：
 
-## 全局注意力逻辑
-不使用自注意力以避免显存过大，改为使用非对称全局latent token，即第一层使用寄存token查询事件token作交叉注意力，第二层token内部进行自注意力实现全局交互，第三层再使用事件token查询寄存token作交叉注意力实现特征修正。每个latent token使用唯一性身份编码以区分彼此，不显式加入时空位置编码。latent token在每层注意力块之间使用残差连接。
+- [框架设计](doc/framework.md)
+- [自监督训练、损失与验证](doc/ssl.md)
+- [完整实现计划](plan.md)
 
-## 运动偏移逻辑
-根据论文EventMG的观点，事件点适当扰动可以获取到更丰富的局部纹理特征，因此采用相类似的设置生成运动偏移坐标。将各个事件点对应的特征作一次MLP，然后使用Tanh分别预测各个运动偏移坐标的u和v运动量，并与时间戳的差计算空间位移。
+## 当前实现范围
 
-## 前向泼洒逻辑
-将事件点按其扰动后的空间坐标$x' = x + u\Delta t, y' = y + v\Delta t$，但是需要对各个位置上的泼洒后的特征进行计数归一化。在使用双线性内插计算泼洒特征的同时，也一并计算泼洒事件点双线性插值的权重。完成泼洒后，将累加所得的特征图除以事件点权重数得到归一化特征图。在此基础上，由于事件点是稀疏的，利用权重数作为软门限值，将归一化特征图与可学习的空嵌入向量进行门控融合，并经过ResNet卷积网络后产生当层金字塔特征，金字塔每个尺度使用各自唯一的空嵌入且空嵌入标有尺度维度的编码。在训练初期，阻断u, v的更新，保持u, v始终为零。
+已实现 GEN1 `.dat` 内存映射读取、uint32 时间戳解绕、packed batch、参考/CUDA 算子、四阶段事件 Backbone、Global Latent Attention、真实受监督的 temporal pooling、两层未来体素 decoder、带 raw-splat 防泄露 mask 的 Motion Neck、多尺度 deformable spatial MAE、TESPEC long-accumulated `DynamicImage`、BF16、单/多卡训练、TensorBoard、checkpoint 和描述器导出。
 
-# 自监督算法设计
-自监督分两部分进行，针对时间序列的自监督采用逐点Mask AutoEncoder的策略，针对金字塔特征的自监督采用体素栅格MAE的策略，两者共享同一段Mask事件流输入。首先，对于当前输入的事件流，设计合适的时间桶数与空间窗大小以产生体素栅格，利用三线性插值计算每个栅格内的事件计数权重，然后选取事件流后段完整删去（起始时间随机采样），保留未被删除的其他位置，避免仅通过体素法掩模造成网络模型利用时空邻域相关性走捷径，由此产生时间序列特征与金字塔特征。后半段时长比例随着训练时长延长而逐渐增大，以增加学习的难度。记录被删除的所有事件点对应的时空体素坐标。注意，有掩码的学习中，KD树仅生成未被掩盖的事件点，被掩盖的事件点一律舍去。
-## 时间序列特征自监督
-利用已知的事件流学习产生时间序列特征，然后将所有时间体素栅格（所有空间位置和时间位置上）按时空位置编码后作为查询值，查询时间序列输出的latent token，由轻量级的解码头预测各个时空位置上正负事件个数，并与真实的栅格内的事件个数计算负二项分布的负对数似然。此外，再进一步解码各个时空栅格的内部相对坐标x,y,t，与真实栅格内的事件中心坐标计算MSE损失。
+模型结构位于 `models/`；随机 mask、DynamicImage 目标和可视化等训练策略位于 `strategies/`，两者不混放。
 
-## 金字塔特征自监督
-采用TESPEC伪灰度图像重建方式，将事件流重建为参考时刻t_ref的单帧图像。然后在金字塔特征上，使用一组全新的空间位置掩码，排除所有被掩盖的空间位置token，将剩余的token分别叠加空间坐标编码和金字塔层数编码后，拉直连接在一起，使用Deformable Transformer进行解码以输出掩码位置处的重建图像像素灰度，然后使用像素级别归一化Patch的计算MSE损失，仅计算掩码位置处的损失。
+## 安装
+
+先安装与本机 CUDA 匹配的 PyTorch，再安装其余依赖。由于使用了自定义的CUDA核函数，所以需要安装cuda-toolkit相关编译工具：
+
+```bash
+conda create -n dst python=3.11 cuda-toolkit=12.8
+conda activate dst
+python -m pip install -r requirements.txt
+```
+
+CUDA 扩展首次使用时按源码哈希编译到 `.cache/cuda_extensions`。可强制使用 PyTorch 参考实现：
+
+```bash
+export EVENT_SSL_DISABLE_CUDA_EXT=1
+```
+
+## 数据与配置
+
+```text
+<gen1-root>/
+├── train/*_td.dat
+└── val/*_td.dat
+```
+
+数据根目录在 `configs/dataset_gen1.yaml` 中设置。M/L 训练配置分别为 `configs/pretrain_m.yaml` 和 `configs/pretrain_l.yaml`，模型配置为对应的 `configs/backbone_*.yaml`。训练进度只使用 global step。
+
+## 训练
+
+```bash
+python train_pretrain.py --config configs/pretrain_m.yaml
+torchrun --standalone --nproc_per_node=4 train_pretrain.py --config configs/pretrain_m.yaml
+```
+
+新架构训练应从头开始。恢复同架构 checkpoint 或只加载权重：
+
+```bash
+python train_pretrain.py --config configs/pretrain_m.yaml --resume runs/pretrain_m/last.ckpt
+python train_pretrain.py --config configs/pretrain_m.yaml --weights path/to/weights.pt
+```
+
+启动 TensorBoard：
+
+```bash
+tensorboard --logdir runs
+```
+
+所有验证项使用 `val/`，包括全部 loss/健康统计以及：
+
+- `val/dynamic_image_prediction`：可见 target patch 与 masked prediction 的组合图；
+- `val/dynamic_image_target`：实际参与 MSE 的逐 patch 标准化目标；
+- `val/dynamic_image_raw_target`：TESPEC 1%/99% 显示归一化后的原始状态；
+- `val/spatial_mask`：空间遮挡。
+
+验证 iterator 会跨验证 step 连续推进，并自动提高每次 batch 数，确保剩余验证 step 能覆盖完整验证分片。
+
+## 测试与导出
+
+```bash
+EVENT_SSL_DISABLE_CUDA_EXT=1 PYTHONPATH=. pytest -q tests
+EVENT_SSL_DISABLE_CUDA_EXT=1 PYTHONPATH=. torchrun --standalone --nproc_per_node=2 tests/ddp_bf16_smoke.py
+python export_descriptor.py --checkpoint runs/pretrain_m/last.ckpt --output exports/event_descriptor.pt
+```

@@ -1,0 +1,9 @@
+# Install a CUDA-matched PyTorch build first when training on GPU.
+torch>=2.4
+numpy>=1.26,<3
+PyYAML>=6.0,<7
+tensorboard>=2.14
+tqdm>=4.66
+
+# Test dependency
+pytest>=8.0

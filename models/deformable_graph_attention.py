@@ -22,7 +22,13 @@ class DGA(nn.Module):
             ],
             dtype=torch.float32,
         )
-        self.register_buffer("base", corners[:d] * base)
+        if d == 4:
+            # A regular tetrahedron keeps the reduced M configuration centered
+            # in all three axes. Taking corners[:4] puts every point at x=-1.
+            corners = corners[torch.tensor([0, 3, 5, 6])]
+        elif d != 8:
+            raise ValueError(f"d must be 4 or 8, got {d}")
+        self.register_buffer("base", corners * base)
         self.delta = delta
         self.offset = nn.Sequential(
             nn.LayerNorm(dim),
@@ -122,9 +128,9 @@ class DGA(nn.Module):
         if self.d < 2:
             return sampling_coordinates.new_zeros(())
         pairwise_distance = torch.cdist(sampling_coordinates, sampling_coordinates)
-        return (
-            (self.base.norm(dim=-1).mean().mul(0.5) - pairwise_distance)
-            .clamp_min(0)
-            .square()
-            .mean()
+        minimum_distance = self.base.abs().max().mul(0.5)
+        penalty = (minimum_distance - pairwise_distance).clamp_min(0).square()
+        off_diagonal = ~torch.eye(
+            self.d, dtype=torch.bool, device=sampling_coordinates.device
         )
+        return penalty[:, off_diagonal].mean()

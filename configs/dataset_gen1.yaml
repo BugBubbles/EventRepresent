@@ -3,6 +3,7 @@ dataset:
   split: train
   sensor_hw: [240, 304]
   min_events: 4096
+  future_min_events: 512
   max_events: 30000
   window_stride_events: 30000
   cache_dir: .cache/gen1_indices

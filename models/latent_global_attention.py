@@ -14,8 +14,11 @@ class GlobalLatentBlock(nn.Module):
         self.f_to_z = nn.MultiheadAttention(
             dim, heads, dropout=dropout, batch_first=True
         )
-        self.ln = nn.ModuleList([nn.LayerNorm(dim) for _ in range(6)])
-        self.ffz = nn.Sequential(
+        self.ln = nn.ModuleList([nn.LayerNorm(dim) for _ in range(7)])
+        self.ffz_cross = nn.Sequential(
+            nn.Linear(dim, dim * 2), nn.GELU(), nn.Linear(dim * 2, dim)
+        )
+        self.ffz_self = nn.Sequential(
             nn.Linear(dim, dim * 2), nn.GELU(), nn.Linear(dim * 2, dim)
         )
         self.fff = nn.Sequential(
@@ -34,16 +37,17 @@ class GlobalLatentBlock(nn.Module):
                 self.ln[0](zz), self.ln[1](f), self.ln[1](f), need_weights=False
             )[0]
             zz = zz + a
-            zz = zz + self.ffz(self.ln[2](zz))
+            zz = zz + self.ffz_cross(self.ln[2](zz))
             zz = (
                 zz
                 + self.self_attn(
                     self.ln[3](zz), self.ln[3](zz), self.ln[3](zz), need_weights=False
                 )[0]
             )
-            zz = zz + self.ffz(self.ln[4](zz))
+            zz = zz + self.ffz_self(self.ln[4](zz))
             g = self.f_to_z(self.ln[5](f), zz, zz, need_weights=False)[0]
-            f = f + self.gate(torch.cat((f, g), -1)) * g + self.fff(f)
+            f = f + self.gate(torch.cat((f, g), -1)) * g
+            f = f + self.fff(self.ln[6](f))
             outs.append(f[0])
             zs.append(zz[0])
         return torch.cat(outs), torch.stack(zs)

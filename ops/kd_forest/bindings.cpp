@@ -8,42 +8,34 @@
 #include <numeric>
 #include <vector>
 
-std::vector<torch::Tensor> kd_knn_cuda(
-    torch::Tensor points,
-    torch::Tensor queries,
-    torch::Tensor query_ptr,
-    torch::Tensor node_point,
-    torch::Tensor left,
-    torch::Tensor right,
-    torch::Tensor axis,
-    torch::Tensor roots,
-    int64_t k,
-    double radius);
+std::vector<torch::Tensor>
+kd_knn_cuda(torch::Tensor points, torch::Tensor queries,
+            torch::Tensor query_ptr, torch::Tensor node_point,
+            torch::Tensor left, torch::Tensor right, torch::Tensor axis,
+            torch::Tensor roots, int64_t k, double radius);
 
 namespace {
 
 struct BatchBuilder {
-  const float* points;
-  std::vector<int64_t>& order;
-  int64_t* node_point;
-  int64_t* left;
-  int64_t* right;
-  int8_t* axis;
-  int64_t& next_node;
+  const float *points;
+  std::vector<int64_t> &order;
+  int64_t *node_point;
+  int64_t *left;
+  int64_t *right;
+  int8_t *axis;
+  int64_t &next_node;
 
   int choose_axis(int64_t begin, int64_t end, int depth) const {
     if (end - begin <= 1) {
       return depth % 3;
     }
 
-    float lo[3] = {
-        std::numeric_limits<float>::infinity(),
-        std::numeric_limits<float>::infinity(),
-        std::numeric_limits<float>::infinity()};
-    float hi[3] = {
-        -std::numeric_limits<float>::infinity(),
-        -std::numeric_limits<float>::infinity(),
-        -std::numeric_limits<float>::infinity()};
+    float lo[3] = {std::numeric_limits<float>::infinity(),
+                   std::numeric_limits<float>::infinity(),
+                   std::numeric_limits<float>::infinity()};
+    float hi[3] = {-std::numeric_limits<float>::infinity(),
+                   -std::numeric_limits<float>::infinity(),
+                   -std::numeric_limits<float>::infinity()};
 
     for (int64_t i = begin; i < end; ++i) {
       const int64_t p = order[i];
@@ -74,21 +66,18 @@ struct BatchBuilder {
     const int split_axis = choose_axis(begin, end, depth);
     const int64_t middle = begin + (end - begin) / 2;
 
-    std::nth_element(
-        order.begin() + begin,
-        order.begin() + middle,
-        order.begin() + end,
-        [&](int64_t a, int64_t b) {
-          const float va = points[3 * a + split_axis];
-          const float vb = points[3 * b + split_axis];
-          if (va < vb) {
-            return true;
-          }
-          if (va > vb) {
-            return false;
-          }
-          return a < b;
-        });
+    std::nth_element(order.begin() + begin, order.begin() + middle,
+                     order.begin() + end, [&](int64_t a, int64_t b) {
+                       const float va = points[3 * a + split_axis];
+                       const float vb = points[3 * b + split_axis];
+                       if (va < vb) {
+                         return true;
+                       }
+                       if (va > vb) {
+                         return false;
+                       }
+                       return a < b;
+                     });
 
     const int64_t node = next_node++;
     node_point[node] = order[middle];
@@ -99,31 +88,26 @@ struct BatchBuilder {
   }
 };
 
-void validate_point_ptr(const int64_t* ptr, int64_t n, int64_t point_count) {
+void validate_point_ptr(const int64_t *ptr, int64_t n, int64_t point_count) {
   TORCH_CHECK(n >= 2, "point_ptr must have shape [B + 1] with B >= 1");
   TORCH_CHECK(ptr[0] == 0, "point_ptr[0] must be 0");
   for (int64_t i = 0; i + 1 < n; ++i) {
     TORCH_CHECK(ptr[i] <= ptr[i + 1], "point_ptr must be nondecreasing");
   }
-  TORCH_CHECK(
-      ptr[n - 1] == point_count,
-      "point_ptr[-1] must equal points.size(0)");
+  TORCH_CHECK(ptr[n - 1] == point_count,
+              "point_ptr[-1] must equal points.size(0)");
 }
 
-}  // namespace
+} // namespace
 
-std::vector<torch::Tensor> kd_build(
-    torch::Tensor points,
-    torch::Tensor point_ptr) {
-  TORCH_CHECK(
-      points.scalar_type() == torch::kFloat32,
-      "points must be float32");
-  TORCH_CHECK(
-      points.dim() == 2 && points.size(1) == 3,
-      "points must have shape [P, 3]");
-  TORCH_CHECK(
-      point_ptr.scalar_type() == torch::kInt64,
-      "point_ptr must be int64");
+std::vector<torch::Tensor> kd_build(torch::Tensor points,
+                                    torch::Tensor point_ptr) {
+  TORCH_CHECK(points.scalar_type() == torch::kFloat32,
+              "points must be float32");
+  TORCH_CHECK(points.dim() == 2 && points.size(1) == 3,
+              "points must have shape [P, 3]");
+  TORCH_CHECK(point_ptr.scalar_type() == torch::kInt64,
+              "point_ptr must be int64");
   TORCH_CHECK(point_ptr.dim() == 1, "point_ptr must be one-dimensional");
 
   const auto target_device = points.device();
@@ -132,18 +116,19 @@ std::vector<torch::Tensor> kd_build(
 
   const int64_t point_count = points_cpu.size(0);
   const int64_t batch_count = point_ptr_cpu.numel() - 1;
-  const float* point_data = points_cpu.data_ptr<float>();
-  const int64_t* ptr_data = point_ptr_cpu.data_ptr<int64_t>();
+  const float *point_data = points_cpu.data_ptr<float>();
+  const int64_t *ptr_data = point_ptr_cpu.data_ptr<int64_t>();
 
   validate_point_ptr(ptr_data, point_ptr_cpu.numel(), point_count);
   for (int64_t i = 0; i < point_count * 3; ++i) {
-    TORCH_CHECK(
-        std::isfinite(point_data[i]),
-        "points must contain only finite coordinates");
+    TORCH_CHECK(std::isfinite(point_data[i]),
+                "points must contain only finite coordinates");
   }
 
-  const auto i64 = torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU);
-  const auto i8 = torch::TensorOptions().dtype(torch::kInt8).device(torch::kCPU);
+  const auto i64 =
+      torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU);
+  const auto i8 =
+      torch::TensorOptions().dtype(torch::kInt8).device(torch::kCPU);
 
   auto node_point = torch::empty({point_count}, i64);
   auto left = torch::full({point_count}, -1, i64);
@@ -151,11 +136,11 @@ std::vector<torch::Tensor> kd_build(
   auto axis = torch::empty({point_count}, i8);
   auto roots = torch::full({batch_count}, -1, i64);
 
-  int64_t* node_point_data = node_point.data_ptr<int64_t>();
-  int64_t* left_data = left.data_ptr<int64_t>();
-  int64_t* right_data = right.data_ptr<int64_t>();
-  int8_t* axis_data = axis.data_ptr<int8_t>();
-  int64_t* root_data = roots.data_ptr<int64_t>();
+  int64_t *node_point_data = node_point.data_ptr<int64_t>();
+  int64_t *left_data = left.data_ptr<int64_t>();
+  int64_t *right_data = right.data_ptr<int64_t>();
+  int8_t *axis_data = axis.data_ptr<int8_t>();
+  int64_t *root_data = roots.data_ptr<int64_t>();
 
   int64_t next_node = 0;
   for (int64_t b = 0; b < batch_count; ++b) {
@@ -164,14 +149,8 @@ std::vector<torch::Tensor> kd_build(
     std::vector<int64_t> order(static_cast<size_t>(end - begin));
     std::iota(order.begin(), order.end(), begin);
 
-    BatchBuilder builder{
-        point_data,
-        order,
-        node_point_data,
-        left_data,
-        right_data,
-        axis_data,
-        next_node};
+    BatchBuilder builder{point_data, order,     node_point_data, left_data,
+                         right_data, axis_data, next_node};
     root_data[b] = builder.build(0, end - begin, 0);
   }
 
@@ -181,21 +160,14 @@ std::vector<torch::Tensor> kd_build(
     return {node_point, left, right, axis, roots};
   }
 
-  return {
-      node_point.to(target_device),
-      left.to(target_device),
-      right.to(target_device),
-      axis.to(target_device),
-      roots.to(target_device)};
+  return {node_point.to(target_device), left.to(target_device),
+          right.to(target_device), axis.to(target_device),
+          roots.to(target_device)};
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def(
-      "build",
-      &kd_build,
-      "Build a batched 3D KD-tree represented entirely by tensors");
-  m.def(
-      "knn",
-      &kd_knn_cuda,
-      "Exact radius-bounded batched KD-tree kNN query (CUDA)");
+  m.def("build", &kd_build,
+        "Build a batched 3D KD-tree represented entirely by tensors");
+  m.def("knn", &kd_knn_cuda,
+        "Exact radius-bounded batched KD-tree kNN query (CUDA)");
 }

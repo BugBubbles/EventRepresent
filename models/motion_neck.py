@@ -38,11 +38,21 @@ class MotionPyramidNeck(nn.Module):
         self.proj = nn.ModuleList([nn.Linear(dim, dim) for _ in scales])
         self.empty = nn.Parameter(torch.zeros(4, dim))
         self.scale = nn.Parameter(torch.randn(4, dim) * 0.02)
+        self.mask_embedding = nn.Parameter(torch.zeros(4, dim))
         self.density = nn.ModuleList([nn.Conv2d(dim + 1, dim, 1) for _ in scales])
         self.stem = nn.ModuleList([BasicStem(dim) for _ in scales])
         self.fuse = nn.ModuleList([nn.Conv2d(dim, dim, 3, 1, 1) for _ in scales[:-1]])
 
-    def forward(self, out, t0, t1, hw, training_step=0, freeze_steps=133333):
+    def forward(
+        self,
+        out,
+        t0,
+        t1,
+        hw,
+        training_step=0,
+        freeze_steps=133333,
+        patch_mask=None,
+    ):
         f = out.event_features[-1]
         # Keep the frozen head in the autograd graph so DDP can reduce its
         # zero gradients; the output remains exactly zero before unfreezing.
@@ -60,6 +70,7 @@ class MotionPyramidNeck(nn.Module):
         xy = out.visible_coords_pixel[:, :2] + vel * torch.cat(dt)[:, None]
         raw = []
         density = []
+        pyramid_masks = []
         for level, (scale, proj) in enumerate(zip(self.scales, self.proj)):
             H = max(1, int(torch.ceil(hw[:, 0].float().max() / scale)))
             W = max(1, int(torch.ceil(hw[:, 1].float().max() / scale)))
@@ -73,6 +84,26 @@ class MotionPyramidNeck(nn.Module):
                 + self.scale[level][None, :, None, None]
             )
             p = g * norm + (1 - g) * base
+            if patch_mask is not None:
+                level_mask = nn.functional.interpolate(
+                    patch_mask[:, None].float(), size=(H, W), mode="nearest"
+                )
+                level_mask = nn.functional.max_pool2d(
+                    level_mask, kernel_size=3, stride=1, padding=1
+                ).bool()
+                p = torch.where(
+                    level_mask,
+                    self.mask_embedding[level][None, :, None, None],
+                    p,
+                )
+                d = d.masked_fill(level_mask, 0)
+                pyramid_masks.append(level_mask[:, 0])
+            else:
+                pyramid_masks.append(
+                    torch.zeros(
+                        len(t0), H, W, dtype=torch.bool, device=p.device
+                    )
+                )
             raw.append(self.density[level](torch.cat((p, d.log1p()), 1)))
             density.append(d)
         pyr = [None] * 4
@@ -88,4 +119,4 @@ class MotionPyramidNeck(nn.Module):
                 )
             pyr[i] = z
             top = z
-        return pyr, xy, vel, density
+        return pyr, xy, vel, density, pyramid_masks

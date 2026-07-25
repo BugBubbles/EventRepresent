@@ -1,7 +1,8 @@
 defaults:
-  backbone: configs/backbone_v1.yaml
+  backbone: configs/backbone_l.yaml
   dataset: configs/dataset_gen1.yaml
 training:
+  seed: 3407
   micro_batch_size: 1
   num_workers: 8
   prefetch_factor: 4
@@ -26,4 +27,19 @@ ssl:
   future_bins: 8
   patch_size: 16
   mask_ratio: 0.5
-  tespec_bins: 16
+  dynamic_image:
+    mode: long_accumulated
+    time_step: 0.005
+    timestamp_scale: 1.0e-6
+    cutoff_frequency: 5.0
+    events_per_frame: 1500.0
+    max_abs_value: 10.0
+    low_percentile: 0.01
+    high_percentile: 0.99
+  spatial_decoder_layers: 4
+  spatial_sampling_points: 4
+  temporal_decoder_layers: 2
+  image_weight_initial: 0.5
+  image_weight_ramp_start: 20000
+  image_weight_ramp_end: 66667
+  regularizer_start_steps: 66667

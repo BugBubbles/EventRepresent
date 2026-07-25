@@ -26,7 +26,7 @@ GEN1 数据集：/home/temp/EBMV2026/gen1。读取 `.dat` 事件流使用 `data/
 2. **空间 Neck**：预测参考时间条件下的事件运动偏移，将多阶段事件特征前向泼洒到二维网格，并构建多尺度空间金字塔。
 3. **自监督解码器**：
    - 时间分支根据可见事件预测被删除未来尾段的体素统计；
-   - 空间分支根据金字塔特征重建 TESPEC 式伪灰度目标的被遮盖 patch。
+   - 空间分支根据金字塔特征重建 TESPEC DynamicImage 目标的被遮盖 patch。
 
 所有首版参数均在本文中给出。未明确说明时，Agent 必须使用本文默认值，不得自行改变网络宽度、层数、损失形式或掩码策略。任何修改必须在配置文件中显式记录，并作为独立实验运行。
 
@@ -135,53 +135,36 @@ Agent 必须按以下目录组织代码：
 ```text
 project_root/
 ├── configs/
-│   ├── backbone_v1.yaml
-│   ├── pretrain_v1.yaml
-│   └── dataset_<name>.yaml
+│   ├── backbone_m.yaml
+│   ├── backbone_l.yaml
+│   ├── pretrain_m.yaml
+│   ├── pretrain_l.yaml
+│   └── dataset_gen1.yaml
 ├── data/
 │   ├── event_dataset.py
-│   ├── packed_batch.py
-│   ├── temporal_mask.py
-│   ├── voxel_targets.py
-│   └── tespec_target.py
-├── ops/
-│   ├── kd_forest/
-│   │   ├── kd_forest.cpp
-│   │   ├── kd_forest_cuda.cu
-│   │   └── bindings.py
-│   ├── deformable_sampling/
-│   │   ├── deform_sample.cpp
-│   │   ├── deform_sample_cuda.cu
-│   │   └── bindings.py
-│   └── forward_splat/
-│       ├── splat.cpp
-│       ├── splat_cuda.cu
-│       └── bindings.py
+│   └── packed_batch.py
 ├── models/
 │   ├── event_embedding.py
 │   ├── deformable_graph_attention.py
 │   ├── latent_global_attention.py
 │   ├── event_backbone.py
 │   ├── motion_neck.py
-│   ├── pyramid_neck.py
-│   ├── temporal_ssl_decoder.py
-│   └── pyramid_ssl_decoder.py
+│   ├── temporal_ssl.py
+│   ├── spatial_mae.py
+│   └── ssl_model.py
+├── strategies/
+│   ├── tespec.py
+│   └── spatial_mae.py
 ├── losses/
-│   ├── negative_binomial.py
-│   ├── voxel_ssl_loss.py
-│   ├── patch_mae_loss.py
-│   └── deformation_regularization.py
-├── trainers/
-│   ├── pretrain_trainer.py
-│   └── checkpointing.py
+│   └── self_supervised.py
+├── ops/
+│   ├── kd_forest/
+│   ├── forward_splat/
+│   ├── reference.py
+│   └── cuda_ext.py
 ├── tests/
-│   ├── test_kd_forest.py
-│   ├── test_sampling_grad.py
-│   ├── test_splat_mass.py
-│   ├── test_mask_leakage.py
-│   ├── test_nb_loss.py
-│   └── test_end_to_end.py
-└── train_pretrain.py
+├── train_pretrain.py
+└── export_descriptor.py
 ```
 
 ---
@@ -206,6 +189,8 @@ T > 0
 ```
 
 若使用固定事件数窗口，仍必须保存实际物理时长 `T`。时间归一化始终使用预先确定的窗口边界 `t_0, t_1`，不得使用掩码后事件的最小或最大时间。
+
+GEN1 原始时间戳为 uint32。必须先检测回绕、转换到 int64 并减去窗口首时间，再转 float32；禁止先把绝对时间戳转 float32。
 
 ### 3.2 归一化公式
 
@@ -272,16 +257,16 @@ E_{\mathrm{future}}=\{e_i:t_i>t_c\}.
 r_f=\frac{t_1-t_c}{t_1-t_0}.
 \]
 
-训练以完整迭代一轮数据集作为一个epoch，共计训练300个epoch
+训练过程仅以 global step 计数，总训练步数为 400000；训练进度不采用数据集轮次。
 
 课程：
 
 ```text
-epoch 0 - 10 :
+step 0 - 13333:
   r_max = 0.20
-epoch 10 - 150:
+step 13333 - 200000:
   r_max 线性从 0.20 墠长到 0.50
-epoch 150 - 300:
+step 200000 - 400000:
   r_max = 0.50
 ```
 
@@ -324,7 +309,7 @@ future_event_count >= 512
 - 未来体素硬计数；
 - 未来体素三线性密度；
 - 未来体素质心；
-- TESPEC 伪灰度目标。
+- TESPEC DynamicImage 目标。
 
 ---
 
@@ -868,9 +853,9 @@ y_i'=y_i+\delta y_i.
 训练：
 
 ```text
-epoch 0 - 10:
+step 0 - 20000:
   冻结 motion head 参数；输出严格为 0
-epoch 50 以后:
+step 20000 以后:
   正常更新
 ```
 
@@ -1153,13 +1138,13 @@ Q_future [B, G, 128]
 
 ### 14.2 Memory
 
-默认仅查询最终全局 latent：
+memory 拼接最终全局 latent 与最终 temporal pooled tokens：
 
 ```text
-Memory = Z_4 [B,64,128]
+Memory = concat(Z_4, T_4) [B,80,128]
 ```
 
-不直接对全部事件 token 做全局交叉注意力。
+不直接对全部事件 token 做全局交叉注意力。`T_4` 进入真实未来预测图，确保 temporal pool 获得非零预训练梯度。
 
 ### 14.3 解码器结构
 
@@ -1176,11 +1161,11 @@ temporal_ssl_decoder:
 
 ```text
 Q = Q + SelfAttn(LN(Q))
-Q = Q + CrossAttn(LN(Q), LN(Z_4), LN(Z_4))
+Q = Q + CrossAttn(LN(Q), LN(Memory), LN(Memory))
 Q = Q + FFN(LN(Q))
 ```
 
-若 `G > 12000`，关闭 query self-attention，只保留窗口化 self-attention：
+当前 GEN1 配置的 `G = 8 × 15 × 19 = 2280`，直接使用全局 query self-attention。`G > 12000` 的窗口化 self-attention 是后续大分辨率扩展，当前代码尚未实现；在修改传感器尺寸、体素尺寸或时间 bin 使 `G` 超过该阈值前，必须先实现并单独测试：
 
 - 每个时间 bin 独立；
 - 空间窗口 `8x8` 体素；
@@ -1298,78 +1283,57 @@ L_time =
 
 ---
 
-## 16. TESPEC 式伪灰度目标
+## 16. TESPEC DynamicImage 目标
 
-### 16.1 目标数据
+### 16.1 目标与时间分箱
 
-伪灰度目标使用完整未掩码事件流 `E_full` 构建，只作为监督，不进入 Backbone 输入。
+目标使用完整未掩码事件流 `E_full`，只作为监督。GEN1 uint32 时间戳先解绕并转换为窗口相对微秒；随后按固定 5 ms 物理宽度分 bin，而不是把可变时长窗口强制均分为固定数量的 bin。空 bin 更新为恒等映射，可直接跳过。
 
-### 16.2 时间分箱
-
-将完整窗口划分为：
-
-```text
-pseudo_gray_bins = 16
-Delta_t = (t_1 - t_0) / 16
-```
-
-每个 bin 构建 signed event accumulation：
+每个 bin 构造：
 
 \[
-E_k(x,y)=n_k^+(x,y)-n_k^-(x,y).
+E_k(x,y)=n_k^+(x,y)-n_k^-(x,y),
+\qquad
+m_k=\sum_{x,y}|E_k(x,y)|.
 \]
 
-全局事件数：
+这里的 `m_k` 与 TESPEC 源码一致，是正负抵消后的 signed image 绝对值和，不是原始事件总数。
+
+### 16.2 Long-accumulated 更新
+
+初始化每个独立窗口的 `L_0=0`，然后严格执行：
 
 \[
-n_k=\sum_{x,y}[n_k^+(x,y)+n_k^-(x,y)].
+eta_k=\exp\left(-f_crac{m_k}{N_f}\Delta t
+ight),
 \]
-
-### 16.3 TESPEC 更新
-
-初始化：
-
-```text
-L_0(x,y) = 0
-```
-
-每个 bin：
 
 \[
-L_k(x,y)=
-\exp\left(
--\alpha\Delta t\frac{n_k}{N_0}
-\right)L_{k-1}(x,y)
-+C\,E_k(x,y).
+L_k=\operatorname{clip}(eta_kL_{k-1}+E_k,-A,A).
 \]
 
-默认：
+GEN1 参数：
 
-```text
-alpha = 1.0
-C = 1.0
-N_0 = 5000
+```yaml
+mode: long_accumulated
+time_step: 0.005
+timestamp_scale: 1.0e-6
+cutoff_frequency: 5.0
+events_per_frame: 1500.0
+max_abs_value: 10.0
+low_percentile: 0.01
+high_percentile: 0.99
 ```
 
-若数据分辨率和事件率与 1Mpx 数据差异较大，允许按训练集每 bin 事件数中位数调整 `N_0`：
+loss 使用最终原始状态 `L_K∈[-10,10]` 并直接进入逐 patch 标准化；1%/99% 分位数归一化只用于 TensorBoard raw-target 显示，不进入 loss。
 
-```text
-N_0 = median_bin_event_count
-```
+### 16.3 状态生命周期
 
-但首个实验必须保留 5000，并记录平均 `n_k/N_0`。
+本工程使用 shuffled 独立事件窗口，跨窗口保留状态会造成无关样本串扰，因此每个窗口从零初始化。窗口内部的更新核与本地 TESPEC `DynamicImage.update_long_accumulated()` 一致；真实 GEN1 50 ms/10-bin 对照要求逐像素误差为 0。该实现不复现 TESPEC streaming loader 跨连续样本传递 state 的生命周期。
 
-最终目标：
+### 16.4 缓存
 
-```text
-I_target = L_16 [H,W]
-```
-
-将每个样本的 `I_target` 全局裁剪到 0.5% 与 99.5% 分位数，再线性归一化到 `[-1,1]`。
-
-### 16.4 目标缓存
-
-若数据增强不改变事件时间和空间坐标，可离线缓存伪灰度目标。若使用随机裁剪、翻转或旋转，必须先对事件做增强，再在线构建目标，确保严格对齐。
+空间或时间增强后必须重新在线构建 DynamicImage，保证与完整目标事件严格对齐。只有完全确定性的未增强窗口才允许缓存。
 
 ---
 
@@ -1377,7 +1341,7 @@ I_target = L_16 [H,W]
 
 ### 17.1 掩码独立性
 
-空间掩码必须独立于未来事件占用和伪灰度内容，不得根据被删除事件坐标生成。
+空间掩码必须独立于未来事件占用和 DynamicImage 内容，不得根据被删除事件坐标生成。
 
 ### 17.2 基础 patch
 
@@ -1414,8 +1378,8 @@ M_s = max_pool(M_full, kernel=scale_s, stride=scale_s)
 
 ### 17.5 运动头梯度
 
-epoch 0-10 运动输出为零。
-epoch 10 后，空间重建损失可以传入运动头，但受第 10.4 节正则约束。
+step 0-20000 运动输出为零。
+step 20000 后，空间重建损失可以传入运动头，但受第 10.4 节正则约束。
 
 ---
 
@@ -1475,7 +1439,7 @@ pyramid_ssl_decoder:
 Linear(128, 16*16)
 ```
 
-重建单通道伪灰度 patch。
+重建单通道 DynamicImage patch。
 
 ---
 
@@ -1503,7 +1467,7 @@ Linear(128, 16*16)
 
 ## 20. 总损失
 
-### 20.1 epoch 0-10
+### 20.1 step 0-20000
 
 运动冻结：
 
@@ -1513,7 +1477,7 @@ L_total =
   + 0.5 * L_img
 ```
 
-### 20.2 epoch 10-50
+### 20.2 step 20000-66667
 
 逐步开启空间损失：
 
@@ -1521,7 +1485,7 @@ L_total =
 lambda_img 从 0.5 线性增至 1.0
 ```
 
-### 20.3 epoch 50 以后
+### 20.3 step 66667 以后
 
 ```text
 L_total =
@@ -1567,8 +1531,8 @@ optimizer:
 ### 21.2 学习率调度
 
 ```text
-warmup_steps = 5000
-总epochs = 300
+warmup_steps = 10000
+total_steps = 400000
 warmup: linear 0 -> 2e-4
 之后: cosine decay 到 1e-6
 ```
@@ -1576,33 +1540,32 @@ warmup: linear 0 -> 2e-4
 ### 21.3 精度与梯度
 
 ```text
-precision = BF16，硬件不支持时使用 FP16
+precision = BF16（不支持 BF16 的硬件将配置改为 FP32）
 gradient_clip_norm = 1.0
-gradient_checkpointing = true（12个 local layers 和 global blocks）
 ```
 
-KD-tree 坐标、距离、softmax 归一化、splat 权重累计和负二项 loss 强制使用 FP32。
+线性层、attention、CNN、BCE、density、centroid 和 image loss 允许 BF16 autocast。KD-tree 坐标/距离、forward-splat 累加、DynamicImage 状态与分位数、loss 累加器，以及负二项的 `log/lgamma` 使用 FP32。当前实现不启用 gradient checkpointing 或 FP16 GradScaler。
 
 ### 21.4 Batch
 
-默认有效 batch：
+当前训练器的有效 batch 为：
 
 ```text
-effective_batch_size = 8
+effective_batch_size = world_size * micro_batch_size
+M: micro_batch_size = 2
+L: micro_batch_size = 1
 ```
 
-根据 GPU 显存调整 micro batch 和 gradient accumulation，但不得改变有效 batch。
+当前实现没有梯度累积。M 使用 4 个进程时有效 batch 为 8；L 使用 8 个进程时有效 batch 为 8。使用其他进程数时必须按上述公式理解实际有效 batch，不得在未实现梯度累积时把配置记作固定的 8。
 
-样本按事件数分桶：
+当前 DataLoader 使用随机或 DistributedSampler，没有事件数分桶；窗口上限固定为 30000，M/L 的 micro batch 分别为 2/1。以下分桶仅作为出现明显 rank 负载不均时的后续性能优化，尚未实现：
 
 ```text
-[4096, 8000)
+[4608, 8000)
 [8000, 16000)
 [16000, 24000)
 [24000, 30000]
 ```
-
-每个 mini-batch 优先从同一桶取样，减少负载不均。
 
 ### 21.5 EMA
 
@@ -1635,64 +1598,22 @@ coordinate_jitter: 关闭
 
 ### 23.1 Checkpoint
 
-每 5000 step 保存：
+每 5000 step 保存 `step_XXXXXXX.ckpt` 和 `last.ckpt`，内容包括 model、optimizer、scheduler、global step、完整配置，以及每个 global rank 独立的 Python/NumPy/CPU Torch/CUDA RNG 状态。`RANK` 决定 sampler、writer 和保存者，`LOCAL_RANK` 只选择设备。BF16 不需要 GradScaler。
 
-- model；
-- optimizer；
-- scheduler；
-- GradScaler（FP16 时）；
-- 当前 step；
-- 随机数状态；
-- 配置文件完整副本。
+### 23.2 TensorBoard 标量
 
-保留：
-
-```text
-last.ckpt
-best_time_loss.ckpt
-best_image_loss.ckpt
-best_joint_val.ckpt
-```
-
-### 23.2 必须记录的标量
-所以日志请使用tensorboard一并记录
-
-```text
-loss/total
-loss/time_occ
-loss/time_nb
-loss/time_density
-loss/time_centroid
-loss/image_mse
-loss/offset_mag
-loss/kernel_repulsion
-stats/future_ratio
-stats/visible_events
-stats/future_events
-stats/nonempty_voxel_ratio
-stats/mean_pred_count
-stats/mean_true_count
-stats/motion_abs_mean
-stats/motion_abs_max
-stats/oob_ratio
-stats/empty_sample_ratio_per_stage
-stats/splat_occupied_ratio_per_level
-stats/grad_cos_time_image
-```
+训练和验证统一使用 `train/` 与 `val/` 前缀，记录 total/time/image 各子损失、学习率、image/regularizer 权重、future ratio、visible/future events、nonempty voxel ratio、mean predicted/true count、motion magnitude、empty sample ratio 和四层 splat occupied ratio。性能计时使用 `performance/`。
 
 ### 23.3 可视化
 
-每 10000 step 保存固定验证样本：
+验证图像全部使用 `val/`：
 
-- 原始可见事件图；
-- 真实未来正/负计数图；
-- 预测未来正/负计数图；
-- 真实/预测体素质心；
-- TESPEC 伪灰度目标；
-- 空间 mask；
-- 重建 patch；
-- 运动位移矢量；
-- 四层 splat density。
+- `val/dynamic_image_prediction`：可见 target patch 与 masked prediction 的组合；
+- `val/dynamic_image_target`：实际参与 MSE 的 patch-normalized target；
+- `val/dynamic_image_raw_target`：TESPEC 1%/99% 显示归一化；
+- `val/spatial_mask`：原图尺度 mask。
+
+标准化目标写入前将 `[-3,3]` 映射到 `[0,1]`，避免负值被图像编码截黑。
 
 ---
 
@@ -1804,7 +1725,7 @@ relative_error < 1e-3 (BF16/FP16 CUDA)
 
 ### 25.7 运动冻结
 
-epoch 0-10：
+step 0-20000：
 
 ```text
 max(abs(u)) == 0
@@ -1888,7 +1809,7 @@ B * T_v * Y_v * X_v
 
 完成：
 
-- 伪灰度 target；
+- DynamicImage target；
 - independent spatial mask；
 - Deformable decoder；
 - normalized patch MSE。
@@ -1897,11 +1818,11 @@ B * T_v * Y_v * X_v
 
 ### Milestone 5：联合训练
 
-按第 20、21 节正式训练 300 epoch。
+按第 20、21 节正式训练至 400000 step。
 
 ### Milestone 6：运动解冻
 
-确认 epoch 10 后：
+确认 step 20000 后：
 
 - 位移从 0 平滑增长；
 - OOB ratio 保持 `<5%`；
@@ -1985,7 +1906,7 @@ B * T_v * Y_v * X_v
 - 大计数是否未使用 FP32；
 - `loggamma` 是否使用稳定实现。
 
-### 28.5 伪灰度目标全黑或饱和
+### 28.5 DynamicImage 目标全黑或饱和
 
 检查：
 
@@ -2114,7 +2035,7 @@ latent:
 
 motion:
   radius_px: 32
-  freeze_epochs: 10
+  freeze_steps: 20000
 
 pyramid:
   levels: 4
@@ -2130,23 +2051,28 @@ future_ssl:
   temporal_decoder_layers: 2
 
 image_ssl:
-  tespec_bins: 16
-  tespec_alpha: 1.0
-  tespec_C: 1.0
-  tespec_N0: 5000
+  dynamic_image:
+    mode: long_accumulated
+    time_step: 0.005
+    timestamp_scale: 1.0e-6
+    cutoff_frequency: 5.0
+    events_per_frame: 1500.0
+    max_abs_value: 10.0
+    low_percentile: 0.01
+    high_percentile: 0.99
   patch_size: 16
   mask_ratio: 0.50
   deform_decoder_layers: 4
   sampling_points_per_head_level: 4
 
 training:
-  total_epochs: 300
-  effective_batch_size: 8
+  total_steps: 400000
+  micro_batch_size: 2
   optimizer: AdamW
   lr: 2.0e-4
   betas: [0.9, 0.95]
   weight_decay: 0.05
-  warmup_steps: 5000
+  warmup_steps: 10000
   min_lr: 1.0e-6
   precision: bf16
   grad_clip: 1.0

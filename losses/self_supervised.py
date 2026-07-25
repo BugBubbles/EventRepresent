@@ -6,6 +6,9 @@ import torch.nn.functional as functional
 from torch import nn
 
 
+from strategies.spatial_mae import normalized_image_patches
+
+
 def build_future_voxel_targets(
     future_events,
     future_ptr,
@@ -34,7 +37,8 @@ def build_future_voxel_targets(
             .clamp(0, time_bins - 1)
         )
         flat_index = (time_bin * rows + y_bin) * columns + x_bin
-        polarity_index = (events[:, 3] > 0).long()
+        # Channel contract is [positive, negative], matching the 14-D head.
+        polarity_index = (events[:, 3] < 0).long()
         voxel_count = time_bins * rows * columns
         counts = torch.zeros(voxel_count, 2, device=events.device)
         counts.index_put_(
@@ -42,6 +46,41 @@ def build_future_voxel_targets(
             torch.ones_like(flat_index, dtype=torch.float),
             accumulate=True,
         )
+        density = torch.zeros_like(counts)
+        continuous_coordinates = torch.stack(
+            (
+                (events[:, 0] / voxel_size).clamp(0, columns - 1),
+                (events[:, 1] / voxel_size).clamp(0, rows - 1),
+                (
+                    (events[:, 2] - cut_times[batch_index])
+                    / (window_end_times[batch_index] - cut_times[batch_index]).clamp_min(1)
+                    * time_bins
+                ).clamp(0, time_bins - 1),
+            ),
+            1,
+        )
+        lower_coordinates = continuous_coordinates.floor().long()
+        fractions = continuous_coordinates - lower_coordinates
+        limits = (columns - 1, rows - 1, time_bins - 1)
+        for x_offset in (0, 1):
+            for y_offset in (0, 1):
+                for time_offset in (0, 1):
+                    offsets_3d = (x_offset, y_offset, time_offset)
+                    indices = [
+                        (lower_coordinates[:, axis] + offset).clamp_max(limits[axis])
+                        for axis, offset in enumerate(offsets_3d)
+                    ]
+                    weights = torch.ones(len(events), device=events.device)
+                    for axis, offset in enumerate(offsets_3d):
+                        weights = weights * (
+                            fractions[:, axis] if offset else 1 - fractions[:, axis]
+                        )
+                    density_index = (
+                        indices[2] * rows + indices[1]
+                    ) * columns + indices[0]
+                    density.index_put_(
+                        (density_index, polarity_index), weights, accumulate=True
+                    )
         centers = torch.stack(
             (
                 (x_bin.float() + 0.5) * voxel_size,
@@ -71,7 +110,7 @@ def build_future_voxel_targets(
         target_batches.append(
             {
                 "counts": counts,
-                "density": counts,
+                "density": density,
                 "centroids": offset_sums / counts[..., None].clamp_min(1),
                 "valid_centroids": counts > 0,
                 "rows": rows,
@@ -79,46 +118,6 @@ def build_future_voxel_targets(
             }
         )
     return target_batches
-
-
-def build_pseudo_gray_targets(events, event_ptr, sensor_shapes, bins=16):
-    images = []
-    for batch_index in range(event_ptr.numel() - 1):
-        start, end = event_ptr[batch_index].item(), event_ptr[batch_index + 1].item()
-        sample_events = events[start:end]
-        height, width = map(int, sensor_shapes[batch_index])
-        image = torch.zeros(height * width, device=events.device)
-        for bin_index in range(bins):
-            lower = (
-                sample_events[0, 2]
-                + (sample_events[-1, 2] - sample_events[0, 2]) * bin_index / bins
-            )
-            upper = (
-                sample_events[0, 2]
-                + (sample_events[-1, 2] - sample_events[0, 2]) * (bin_index + 1) / bins
-            )
-            in_bin = sample_events[
-                (sample_events[:, 2] >= lower) & (sample_events[:, 2] < upper)
-            ]
-            signed = torch.zeros_like(image)
-            signed.index_add_(
-                0, in_bin[:, 1].long() * width + in_bin[:, 0].long(), in_bin[:, 3]
-            )
-            image = (
-                image
-                * torch.exp(torch.tensor(-len(in_bin) / 5000.0, device=events.device))
-                + signed
-            )
-        image = image.view(height, width)
-        quantiles = torch.quantile(
-            image, torch.tensor([0.005, 0.995], device=events.device)
-        )
-        dynamic_range = quantiles[1] - quantiles[0]
-        if dynamic_range < 1e-3:
-            images.append(torch.zeros_like(image))
-        else:
-            images.append(((image - quantiles[0]) / dynamic_range * 2 - 1).clamp(-1, 1))
-    return torch.stack(images)
 
 
 class SelfSupervisedCriterion(nn.Module):
@@ -129,49 +128,91 @@ class SelfSupervisedCriterion(nn.Module):
         image_prediction=None,
         image_target=None,
         image_mask=None,
+        patch_size=16,
+        image_weight=1.0,
     ):
+        loss_zero = voxel_predictions.float().sum() * 0
         component_losses = {
-            "time_occ": voxel_predictions.sum() * 0,
-            "time_nb": voxel_predictions.sum() * 0,
-            "time_density": voxel_predictions.sum() * 0,
-            "time_centroid": voxel_predictions.sum() * 0,
+            "time_occ": loss_zero.clone(),
+            "time_nb": loss_zero.clone(),
+            "time_density": loss_zero.clone(),
+            "time_centroid": loss_zero.clone(),
         }
         for batch_index, target in enumerate(voxel_targets):
             prediction = voxel_predictions[batch_index, : target["counts"].shape[0]]
-            counts = target["counts"]
+            counts = target["counts"].to(prediction.dtype)
             occupancy = counts.gt(0).float()
             positive_weight = (
                 (1 - occupancy).sum(0) / occupancy.sum(0).clamp_min(1)
             ).clamp(1, 20)
-            component_losses["time_occ"] += functional.binary_cross_entropy_with_logits(
-                prediction[:, :2], occupancy, pos_weight=positive_weight
+            component_losses["time_occ"] = component_losses["time_occ"] + torch.stack(
+                [
+                    functional.binary_cross_entropy_with_logits(
+                        prediction[:, polarity],
+                        occupancy[:, polarity],
+                        pos_weight=positive_weight[polarity],
+                    )
+                    for polarity in range(2)
+                ]
+            ).sum()
+            # lgamma/log remain FP32 even when the network runs in BF16.
+            count_prediction = prediction[:, 2:6].float()
+            counts_fp32 = counts.float()
+            mean = (
+                functional.softplus(count_prediction[:, :2]).clamp_max(1e4) + 1e-4
             )
-            mean = functional.softplus(prediction[:, 2:4]).clamp_max(1e4) + 1e-4
-            dispersion = functional.softplus(prediction[:, 4:6]).clamp_max(1e4) + 1e-4
+            dispersion = (
+                functional.softplus(count_prediction[:, 2:]).clamp_max(1e4) + 1e-4
+            )
+            log_denominator = torch.log(dispersion + mean)
+
             log_probability = (
-                torch.lgamma(counts + dispersion)
+                torch.lgamma(counts_fp32 + dispersion)
                 - torch.lgamma(dispersion)
-                - torch.lgamma(counts + 1)
-                + dispersion * torch.log(dispersion / (dispersion + mean))
-                + counts * torch.log(mean / (dispersion + mean))
+                - torch.lgamma(counts_fp32 + 1)
+                + dispersion * (torch.log(dispersion) - log_denominator)
+                + counts_fp32 * (torch.log(mean) - log_denominator)
             )
-            valid = counts > 0
-            component_losses["time_nb"] += (
-                -log_probability[valid].mean() if valid.any() else prediction.sum() * 0
-            )
-            component_losses["time_density"] += functional.smooth_l1_loss(
-                torch.log1p(functional.softplus(prediction[:, 6:8])),
-                torch.log1p(target["density"]),
-            )
-            centroid_valid = target["valid_centroids"]
-            component_losses["time_centroid"] += (
-                functional.mse_loss(
-                    prediction[:, 8:11][centroid_valid[:, 0]],
-                    target["centroids"][:, 0][centroid_valid[:, 0]],
+
+            count_valid = counts > 0
+            centroid_valid = target.get("valid_centroids", count_valid).bool()
+            predicted_centroids = prediction[:, 8:14].view(-1, 2, 3)
+            nb_by_polarity = []
+            density_by_polarity = []
+            centroid_by_polarity = []
+            for polarity in range(2):
+                polarity_count_valid = count_valid[:, polarity]
+                polarity_centroid_valid = centroid_valid[:, polarity]
+                nb_by_polarity.append(
+                    -log_probability[:, polarity][polarity_count_valid].mean()
+                    if polarity_count_valid.any()
+                    else prediction.sum() * 0
                 )
-                if centroid_valid[:, 0].any()
-                else prediction.sum() * 0
-            )
+                density_by_polarity.append(
+                    functional.smooth_l1_loss(
+                        torch.log1p(functional.softplus(prediction[:, 6 + polarity])),
+                        torch.log1p(
+                            target["density"][:, polarity].to(prediction.dtype)
+                        ),
+                    )
+                )
+                centroid_by_polarity.append(
+                    functional.mse_loss(
+                        predicted_centroids[:, polarity][polarity_centroid_valid],
+                        target["centroids"][:, polarity][polarity_centroid_valid].to(
+                            prediction.dtype
+                        ),
+                    )
+                    if polarity_centroid_valid.any()
+                    else prediction.sum() * 0
+                )
+            component_losses["time_nb"] = component_losses["time_nb"] + torch.stack(nb_by_polarity).mean()
+            component_losses["time_density"] = component_losses["time_density"] + torch.stack(
+                density_by_polarity
+            ).sum()
+            component_losses["time_centroid"] = component_losses["time_centroid"] + torch.stack(
+                centroid_by_polarity
+            ).sum()
         for name in component_losses:
             component_losses[name] = component_losses[name] / len(voxel_targets)
         time_loss = (
@@ -180,16 +221,27 @@ class SelfSupervisedCriterion(nn.Module):
             + 0.25 * component_losses["time_density"]
             + 2 * component_losses["time_centroid"]
         )
-        image_loss = voxel_predictions.sum() * 0
+        image_loss = loss_zero
         if image_prediction is not None and image_target is not None:
-            resized_target = functional.interpolate(
-                image_target[:, None],
-                size=image_prediction.shape[-2:],
-                mode="bilinear",
-                align_corners=False,
+            if image_mask is None:
+                raise ValueError("image_mask is required for spatial MAE loss")
+            target_patches, _ = normalized_image_patches(image_target, patch_size)
+            selected_targets = torch.stack(
+                [
+                    patches[mask]
+                    for patches, mask in zip(target_patches, image_mask)
+                ]
             )
-            image_loss = functional.mse_loss(image_prediction, resized_target)
-        total_loss = time_loss + image_loss
+            if image_prediction.shape != selected_targets.shape:
+                raise ValueError(
+                    f"image prediction/target mismatch: {image_prediction.shape} vs "
+                    f"{selected_targets.shape}"
+                )
+            image_loss = functional.mse_loss(
+                image_prediction, selected_targets.to(image_prediction.dtype)
+            )
+        total_loss = time_loss + image_weight * image_loss
+        component_losses["time_total"] = time_loss
         component_losses["image_mse"] = image_loss
         component_losses["total"] = total_loss
         return total_loss, component_losses

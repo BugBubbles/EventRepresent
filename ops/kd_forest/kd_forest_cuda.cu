@@ -1,8 +1,8 @@
 #include <torch/extension.h>
 
 #include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAGuard.h>
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -16,19 +16,16 @@ namespace {
 constexpr int kMaxK = 16;
 constexpr int kMaxStack = 96;
 
-__device__ __forceinline__ bool candidate_is_better(
-    float distance,
-    int64_t point_index,
-    float current_distance,
-    int64_t current_index) {
+__device__ __forceinline__ bool candidate_is_better(float distance,
+                                                    int64_t point_index,
+                                                    float current_distance,
+                                                    int64_t current_index) {
   return distance < current_distance ||
-      (distance == current_distance && point_index < current_index);
+         (distance == current_distance && point_index < current_index);
 }
 
-__device__ __forceinline__ int find_batch(
-    int64_t query_index,
-    const int64_t* query_ptr,
-    int batch_count) {
+__device__ __forceinline__ int
+find_batch(int64_t query_index, const int64_t *query_ptr, int batch_count) {
   int lo = 0;
   int hi = batch_count;
   while (lo + 1 < hi) {
@@ -43,21 +40,13 @@ __device__ __forceinline__ int find_batch(
 }
 
 __global__ void kd_knn_kernel(
-    const float* __restrict__ points,
-    const float* __restrict__ queries,
-    const int64_t* __restrict__ query_ptr,
-    const int64_t* __restrict__ node_point,
-    const int64_t* __restrict__ left,
-    const int64_t* __restrict__ right,
-    const int8_t* __restrict__ axis,
-    const int64_t* __restrict__ roots,
-    int64_t query_count,
-    int batch_count,
-    int k,
-    float radius_squared,
-    int64_t* __restrict__ out_index,
-    float* __restrict__ out_distance,
-    uint8_t* __restrict__ out_valid) {
+    const float *__restrict__ points, const float *__restrict__ queries,
+    const int64_t *__restrict__ query_ptr,
+    const int64_t *__restrict__ node_point, const int64_t *__restrict__ left,
+    const int64_t *__restrict__ right, const int8_t *__restrict__ axis,
+    const int64_t *__restrict__ roots, int64_t query_count, int batch_count,
+    int k, float radius_squared, int64_t *__restrict__ out_index,
+    float *__restrict__ out_distance, uint8_t *__restrict__ out_valid) {
   const int64_t qi =
       static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (qi >= query_count) {
@@ -93,15 +82,12 @@ __global__ void kd_knn_kernel(
     const float distance = dx * dx + dy * dy + dz * dz;
 
     if (isfinite(distance) && distance <= radius_squared &&
-        candidate_is_better(
-            distance, pi, best_distance[k - 1], best_index[k - 1])) {
+        candidate_is_better(distance, pi, best_distance[k - 1],
+                            best_index[k - 1])) {
       int position = k - 1;
       while (position > 0 &&
-             candidate_is_better(
-                 distance,
-                 pi,
-                 best_distance[position - 1],
-                 best_index[position - 1])) {
+             candidate_is_better(distance, pi, best_distance[position - 1],
+                                 best_index[position - 1])) {
         best_distance[position] = best_distance[position - 1];
         best_index[position] = best_index[position - 1];
         --position;
@@ -144,34 +130,24 @@ __global__ void kd_knn_kernel(
   }
 }
 
-void check_cuda_contiguous(const torch::Tensor& tensor, const char* name) {
+void check_cuda_contiguous(const torch::Tensor &tensor, const char *name) {
   TORCH_CHECK(tensor.is_cuda(), name, " must be a CUDA tensor");
   TORCH_CHECK(tensor.is_contiguous(), name, " must be contiguous");
 }
 
-void check_same_device(
-    const torch::Tensor& reference,
-    const torch::Tensor& tensor,
-    const char* name) {
-  TORCH_CHECK(
-      tensor.device() == reference.device(),
-      name,
-      " must be on the same CUDA device as points");
+void check_same_device(const torch::Tensor &reference,
+                       const torch::Tensor &tensor, const char *name) {
+  TORCH_CHECK(tensor.device() == reference.device(), name,
+              " must be on the same CUDA device as points");
 }
 
-}  // namespace
+} // namespace
 
-std::vector<torch::Tensor> kd_knn_cuda(
-    torch::Tensor points,
-    torch::Tensor queries,
-    torch::Tensor query_ptr,
-    torch::Tensor node_point,
-    torch::Tensor left,
-    torch::Tensor right,
-    torch::Tensor axis,
-    torch::Tensor roots,
-    int64_t k,
-    double radius) {
+std::vector<torch::Tensor>
+kd_knn_cuda(torch::Tensor points, torch::Tensor queries,
+            torch::Tensor query_ptr, torch::Tensor node_point,
+            torch::Tensor left, torch::Tensor right, torch::Tensor axis,
+            torch::Tensor roots, int64_t k, double radius) {
   check_cuda_contiguous(points, "points");
   check_cuda_contiguous(queries, "queries");
   check_cuda_contiguous(query_ptr, "query_ptr");
@@ -189,25 +165,21 @@ std::vector<torch::Tensor> kd_knn_cuda(
   check_same_device(points, axis, "axis");
   check_same_device(points, roots, "roots");
 
-  TORCH_CHECK(
-      points.scalar_type() == torch::kFloat32 &&
-          queries.scalar_type() == torch::kFloat32,
-      "points and queries must be float32");
-  TORCH_CHECK(
-      query_ptr.scalar_type() == torch::kInt64 &&
-          node_point.scalar_type() == torch::kInt64 &&
-          left.scalar_type() == torch::kInt64 &&
-          right.scalar_type() == torch::kInt64 &&
-          roots.scalar_type() == torch::kInt64,
-      "query_ptr, node_point, left, right, and roots must be int64");
+  TORCH_CHECK(points.scalar_type() == torch::kFloat32 &&
+                  queries.scalar_type() == torch::kFloat32,
+              "points and queries must be float32");
+  TORCH_CHECK(query_ptr.scalar_type() == torch::kInt64 &&
+                  node_point.scalar_type() == torch::kInt64 &&
+                  left.scalar_type() == torch::kInt64 &&
+                  right.scalar_type() == torch::kInt64 &&
+                  roots.scalar_type() == torch::kInt64,
+              "query_ptr, node_point, left, right, and roots must be int64");
   TORCH_CHECK(axis.scalar_type() == torch::kInt8, "axis must be int8");
 
-  TORCH_CHECK(
-      points.dim() == 2 && points.size(1) == 3,
-      "points must have shape [P, 3]");
-  TORCH_CHECK(
-      queries.dim() == 2 && queries.size(1) == 3,
-      "queries must have shape [Q, 3]");
+  TORCH_CHECK(points.dim() == 2 && points.size(1) == 3,
+              "points must have shape [P, 3]");
+  TORCH_CHECK(queries.dim() == 2 && queries.size(1) == 3,
+              "queries must have shape [Q, 3]");
   TORCH_CHECK(query_ptr.dim() == 1, "query_ptr must be one-dimensional");
   TORCH_CHECK(node_point.dim() == 1, "node_point must be one-dimensional");
   TORCH_CHECK(left.dim() == 1, "left must be one-dimensional");
@@ -216,23 +188,21 @@ std::vector<torch::Tensor> kd_knn_cuda(
   TORCH_CHECK(roots.dim() == 1, "roots must be one-dimensional");
 
   TORCH_CHECK(k >= 1 && k <= kMaxK, "k must be in [1, 16]");
-  TORCH_CHECK(!std::isnan(radius) && radius >= 0.0, "radius must be nonnegative");
+  TORCH_CHECK(!std::isnan(radius) && radius >= 0.0,
+              "radius must be nonnegative");
   TORCH_CHECK(roots.numel() >= 1, "the tree must contain at least one batch");
+  TORCH_CHECK(query_ptr.numel() == roots.numel() + 1,
+              "query_ptr must have shape [B + 1]");
   TORCH_CHECK(
-      query_ptr.numel() == roots.numel() + 1,
-      "query_ptr must have shape [B + 1]");
-  TORCH_CHECK(
-      node_point.numel() == points.size(0) &&
-          left.numel() == points.size(0) &&
-          right.numel() == points.size(0) &&
-          axis.numel() == points.size(0),
+      node_point.numel() == points.size(0) && left.numel() == points.size(0) &&
+          right.numel() == points.size(0) && axis.numel() == points.size(0),
       "tree tensors must each contain one entry per point");
 
-  auto out_index = torch::empty(
-      {queries.size(0), k}, queries.options().dtype(torch::kInt64));
+  auto out_index = torch::empty({queries.size(0), k},
+                                queries.options().dtype(torch::kInt64));
   auto out_distance = torch::empty({queries.size(0), k}, queries.options());
-  auto out_valid = torch::empty(
-      {queries.size(0), k}, queries.options().dtype(torch::kUInt8));
+  auto out_valid = torch::empty({queries.size(0), k},
+                                queries.options().dtype(torch::kUInt8));
 
   if (queries.size(0) == 0) {
     return {out_index, out_distance, out_valid};
@@ -240,28 +210,17 @@ std::vector<torch::Tensor> kd_knn_cuda(
 
   at::cuda::CUDAGuard device_guard(points.device());
   constexpr int threads = 256;
-  const int blocks = static_cast<int>((queries.size(0) + threads - 1) / threads);
+  const int blocks =
+      static_cast<int>((queries.size(0) + threads - 1) / threads);
   const float radius_squared = static_cast<float>(radius * radius);
 
-  kd_knn_kernel<<<
-      blocks,
-      threads,
-      0,
-      at::cuda::getCurrentCUDAStream()>>>(
-      points.data_ptr<float>(),
-      queries.data_ptr<float>(),
-      query_ptr.data_ptr<int64_t>(),
-      node_point.data_ptr<int64_t>(),
-      left.data_ptr<int64_t>(),
-      right.data_ptr<int64_t>(),
-      axis.data_ptr<int8_t>(),
-      roots.data_ptr<int64_t>(),
-      queries.size(0),
-      static_cast<int>(roots.numel()),
-      static_cast<int>(k),
-      radius_squared,
-      out_index.data_ptr<int64_t>(),
-      out_distance.data_ptr<float>(),
+  kd_knn_kernel<<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+      points.data_ptr<float>(), queries.data_ptr<float>(),
+      query_ptr.data_ptr<int64_t>(), node_point.data_ptr<int64_t>(),
+      left.data_ptr<int64_t>(), right.data_ptr<int64_t>(),
+      axis.data_ptr<int8_t>(), roots.data_ptr<int64_t>(), queries.size(0),
+      static_cast<int>(roots.numel()), static_cast<int>(k), radius_squared,
+      out_index.data_ptr<int64_t>(), out_distance.data_ptr<float>(),
       out_valid.data_ptr<uint8_t>());
 
   C10_CUDA_KERNEL_LAUNCH_CHECK();

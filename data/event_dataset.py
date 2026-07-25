@@ -32,12 +32,25 @@ def _dat_header(path: str):
     return data_offset, (os.path.getsize(path) - data_offset) // 8
 
 
+def _relative_timestamps(raw_timestamps):
+    """Unwrap uint32 timestamps and return a precision-safe float32 offset."""
+    timestamps = np.asarray(raw_timestamps, dtype=np.uint32).astype(np.int64)
+    if not len(timestamps):
+        return np.empty(0, dtype=np.float32)
+    wraps = np.concatenate(
+        ([0], np.cumsum(np.diff(timestamps) < 0, dtype=np.int64))
+    )
+    unwrapped = timestamps + wraps * (1 << 32)
+    return (unwrapped - unwrapped[0]).astype(np.float32)
+
+
 class GEN1EventDataset(Dataset):
     def __init__(
         self,
         root,
         split="train",
         min_events=4096,
+        future_min_events=512,
         max_events=30000,
         window_stride_events=30000,
         sensor_hw=(240, 304),
@@ -47,7 +60,14 @@ class GEN1EventDataset(Dataset):
         max_open_files=8,
     ):
         self.root, self.split = Path(root), split
-        self.min_events, self.max_events = min_events, max_events
+        self.min_events = min_events
+        self.future_min_events = future_min_events
+        self.max_events = max_events
+        self.required_window_events = min_events + future_min_events
+        if max_events < self.required_window_events:
+            raise ValueError(
+                "max_events must fit min_events + future_min_events"
+            )
         self.stride, self.hw, self.max_open_files = (
             window_stride_events,
             tuple(sensor_hw),
@@ -62,7 +82,8 @@ class GEN1EventDataset(Dataset):
         cache.mkdir(parents=True, exist_ok=True)
         key = hashlib.sha1(
             (
-                "|".join(map(str, event_files)) + f"/{max_events}/{window_stride_events}"
+                "|".join(map(str, event_files))
+                + f"/{min_events}/{future_min_events}/{max_events}/{window_stride_events}"
             ).encode()
         ).hexdigest()[:16]
         cache_file = cache / f"{split}_{key}.npz"
@@ -77,9 +98,14 @@ class GEN1EventDataset(Dataset):
             for file_index, event_file in enumerate(event_files):
                 data_offset, event_count = _dat_header(str(event_file)); offsets.append(data_offset)
                 # windows never exceed max_events; final partial windows are retained if valid.
-                for event_start in range(0, max(0, event_count - min_events + 1), window_stride_events):
+                for event_start in range(
+                    0,
+                    max(0, event_count - self.required_window_events + 1),
+                    window_stride_events,
+                ):
                     window_count = min(max_events, event_count - event_start)
-                    if window_count >= min_events: windows.append((file_index, event_start, window_count))
+                    if window_count >= self.required_window_events:
+                        windows.append((file_index, event_start, window_count))
             self.offsets = np.asarray(offsets, np.int64)
             self.windows = np.asarray(windows, np.int64)
             if cache_indices:
@@ -115,15 +141,13 @@ class GEN1EventDataset(Dataset):
         decoded_events = np.empty((window_event_count, 4), np.float32)
         decoded_events[:, 0] = packed_coordinates & 0x3FFF
         decoded_events[:, 1] = (packed_coordinates >> 14) & 0x3FFF
-        decoded_events[:, 2] = raw_events["t"]
+        decoded_events[:, 2] = _relative_timestamps(raw_events["t"])
         decoded_events[:, 3] = ((packed_coordinates >> 28) & 1) * 2 - 1
         if np.random.random() < self.augment.get("horizontal_flip", 0):
             decoded_events[:, 0] = self.hw[1] - 1 - decoded_events[:, 0]
         time_scale_range = self.augment.get("time_scale")
         if time_scale_range:
-            decoded_events[:, 2] = (decoded_events[:, 2] - decoded_events[0, 2]) * np.random.uniform(*time_scale_range) + decoded_events[
-                0, 2
-            ]
+            decoded_events[:, 2] *= np.random.uniform(*time_scale_range)
         return {
             "events": torch.from_numpy(decoded_events.copy()),
             "t0": float(decoded_events[0, 2]), "t1": float(decoded_events[-1, 2]),

@@ -2,6 +2,7 @@
 
 import torch
 from models import EventSSLModel
+from strategies import random_patch_mask
 
 device = torch.device("cuda")
 torch.manual_seed(0)
@@ -24,6 +25,7 @@ with torch.no_grad():
         torch.tensor([100.0], device=device),
         torch.tensor([[240, 304]], device=device),
         profile=True,
+        patch_mask=random_patch_mask(1, 240, 304, 16, 0.5, device),
     )
 for name, milliseconds in sorted(
     result["performance_ms"].items(), key=lambda item: item[1], reverse=True

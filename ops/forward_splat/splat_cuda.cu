@@ -1,7 +1,7 @@
+#include <c10/cuda/CUDAException.h>
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <torch/extension.h>
-#include <c10/cuda/CUDAException.h>
 #include <vector>
 __device__ int batch_of(int i, const int64_t *p, int b) {
   int x = 0;

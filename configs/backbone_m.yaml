@@ -19,4 +19,4 @@ latent:
 
 pyramid: 
   scales: [2, 4, 8, 16]
-  channels: 128
+  channels: 64
