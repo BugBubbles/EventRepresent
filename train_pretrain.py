@@ -599,14 +599,7 @@ def main():
         train_loader.sampler.set_epoch(train_cycle)
     train_iterator = iter(train_loader)
     validation_iterator = iter(validation_loader)
-    validation_interval = training["validation_every_steps"]
-    remaining_validation_runs = max(
-        1, total_steps // validation_interval - global_step // validation_interval
-    )
-    validation_batches = max(
-        training["validation_batches"],
-        math.ceil(len(validation_loader) / remaining_validation_runs),
-    )
+    validation_batches = len(validation_loader)
     progress = tqdm(
         total=total_steps,
         initial=global_step,

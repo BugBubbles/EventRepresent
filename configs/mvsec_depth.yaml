@@ -1,8 +1,9 @@
-pretrained_backbone: runs/pretrain_m/step_0200000.ckpt
+pretrained_backbone: runs/pretrain_m/step_0350000.ckpt
 backbone_config: configs/backbone_m.yaml
 depth:
   # Strictly compatible with pretrained/dinov2_vitl14_kitti_dpt_head.pth.
   dpt_pretrained: pretrained/dinov2_vitl14_kitti_dpt_head.pth
+  frozen_backbone: False
   patch_size: 16
   event_window_ms: 20.0
   max_events: 30000
@@ -20,7 +21,7 @@ dataset:
 training:
   seed: 3407
   epochs: 20
-  batch_size: 2
+  batch_size: 8
   num_workers: 4
   prefetch_factor: 2
   lr: 1.0e-4
@@ -29,4 +30,5 @@ training:
   weight_decay: 0.01
   grad_clip: 1.0
   precision: bf16
-  log_dir: runs/mvsec_depth
+  log_dir: runs/mvsec_depth_fullft
+  log_interval: 10

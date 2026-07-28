@@ -14,7 +14,7 @@ from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 from data import MVSECDepthDataset, mvsec_depth_collate
 from losses import depth_metrics, multiscale_depth_loss
-from models import EventDepthModel, build_frozen_backbone, load_kitti_dpt_head
+from models import EventDepthModel, build_backbone, load_kitti_dpt_head
 
 
 def read_yaml(path):
@@ -149,7 +149,9 @@ def main():
     backbone_cfg = read_yaml(cfg["backbone_config"])
     if int(depth_cfg["max_events"]) != int(depth_cfg["pretrained_max_events"]):
         raise ValueError("depth.max_events must equal depth.pretrained_max_events")
-    backbone = build_frozen_backbone(backbone_cfg, cfg["pretrained_backbone"])
+    backbone = build_backbone(
+        backbone_cfg, cfg["pretrained_backbone"], depth_cfg["frozen_backbone"]
+    )
     model = EventDepthModel(
         backbone,
         event_dim=backbone_cfg["model"]["embed_dim"],
@@ -197,13 +199,11 @@ def main():
     log_dir.mkdir(parents=True, exist_ok=True)
     writer = SummaryWriter(log_dir)
     print(
-        f"device={device}; train={len(train_set)} val={len(val_set)}; frozen={sum(p.numel() for p in model.backbone.parameters())}"
+        f"device={device}; train={len(train_set)} val={len(val_set)}; frozen={sum(p.numel() for p in model.parameters() if p.requires_grad==False)} trainable={sum(p.numel() for p in model.parameters() if p.requires_grad)}"
     )
     for epoch in range(1, int(training["epochs"]) + 1):
         model.train()
-        sums = {"loss": 0.0, "depth_l1": 0.0, "depth_gradient_l1": 0.0}
-        batches = 0
-        for batch in tqdm(train_loader, desc=f"train {epoch}"):
+        for batches, batch in enumerate(tqdm(train_loader, desc=f"train {epoch}")):
             batch = batch.to(device)
             optimizer.zero_grad(set_to_none=True)
             with autocast(device, training["precision"]):
@@ -226,12 +226,22 @@ def main():
                 training["grad_clip"],
             )
             optimizer.step()
-            sums["loss"] += loss.detach().float().item()
-            sums["depth_l1"] += terms["depth_l1"].item()
-            sums["depth_gradient_l1"] += terms["depth_gradient_l1"].item()
-            batches += 1
-        for name, value in sums.items():
-            writer.add_scalar(f"train/{name}", value / max(1, batches), epoch)
+            if batches % int(training["log_interval"]) == 0:
+                writer.add_scalar(
+                    "train_step/loss",
+                    loss.detach().float().item(),
+                    epoch * len(train_loader) + batches,
+                )
+                writer.add_scalar(
+                    "train_step/l1",
+                    terms["depth_l1"].item(),
+                    epoch * len(train_loader) + batches,
+                )
+                writer.add_scalar(
+                    "train_step/gradient_1",
+                    terms["depth_gradient_l1"].item(),
+                    epoch * len(train_loader) + batches,
+                )
         metrics = validate(model, val_loader, device, cfg, writer, epoch)
         scheduler.step()
         checkpoint = {
