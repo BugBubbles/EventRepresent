@@ -1,0 +1,254 @@
+"""Fine-tune a DPT depth decoder on MVSEC with a frozen SSL event backbone."""
+
+from __future__ import annotations
+import argparse, contextlib, random
+from pathlib import Path
+import numpy as np
+import torch
+import torch.nn.functional as functional
+import yaml
+from torch.optim import AdamW
+from torch.optim.lr_scheduler import CosineAnnealingLR
+from torch.utils.data import DataLoader
+from torch.utils.tensorboard import SummaryWriter
+from tqdm import tqdm
+from data import MVSECDepthDataset, mvsec_depth_collate
+from losses import depth_metrics, multiscale_depth_loss
+from models import EventDepthModel, build_frozen_backbone, load_kitti_dpt_head
+
+
+def read_yaml(path):
+    with open(path, "r") as handle:
+        return yaml.safe_load(handle)
+
+
+def autocast(device, precision):
+    return (
+        torch.autocast("cuda", dtype=torch.bfloat16)
+        if device.type == "cuda" and precision == "bf16"
+        else contextlib.nullcontext()
+    )
+
+
+def make_loader(dataset, training, shuffle):
+    workers = int(training["num_workers"])
+    return DataLoader(
+        dataset,
+        batch_size=int(training["batch_size"]),
+        shuffle=shuffle,
+        num_workers=workers,
+        pin_memory=True,
+        persistent_workers=workers > 0,
+        prefetch_factor=int(training["prefetch_factor"]) if workers else None,
+        collate_fn=mvsec_depth_collate,
+    )
+
+
+def colorize_depth(depth, valid, min_depth, max_depth):
+    from matplotlib import colormaps
+
+    normalized = (
+        (
+            (depth.float().clamp(min_depth, max_depth) - min_depth)
+            / (max_depth - min_depth)
+        )
+        .squeeze(0)
+        .squeeze(0)
+        .cpu()
+        .numpy()
+    )
+    color = (
+        torch.from_numpy(colormaps["turbo"](normalized)[..., :3])
+        .permute(2, 0, 1)
+        .float()
+    )
+    return color * valid.squeeze(0).cpu().float()
+
+
+def validate(model, loader, device, configuration, writer, epoch):
+    model.eval()
+    loss_sum = 0.0
+    count = 0
+    metric_sums = {}
+    visualized = False
+    depth_cfg = configuration["depth"]
+    with torch.no_grad():
+        for batch in tqdm(loader, desc=f"val {epoch}", leave=False):
+            batch = batch.to(device)
+            with autocast(device, configuration["training"]["precision"]):
+                prediction = model(
+                    batch.events,
+                    batch.event_ptr,
+                    batch.window_t0,
+                    batch.window_t1,
+                    batch.sensor_hw,
+                )
+                loss, _ = multiscale_depth_loss(
+                    prediction,
+                    batch.depth,
+                    batch.valid,
+                    gradient_weight=depth_cfg["gradient_weight"],
+                )
+            pixels = int(batch.valid.sum().item())
+            metrics = depth_metrics(
+                prediction,
+                batch.depth,
+                batch.valid,
+                depth_cfg["min_depth"],
+                depth_cfg["max_depth"],
+            )
+            loss_sum += loss.float().item() * pixels
+            count += pixels
+            for name, value in metrics.items():
+                metric_sums[name] = metric_sums.get(name, 0.0) + value.item() * pixels
+            if writer and not visualized:
+                common = dict(
+                    min_depth=depth_cfg["min_depth"], max_depth=depth_cfg["max_depth"]
+                )
+                writer.add_image("val/gray", batch.image[0].float().cpu(), epoch)
+                writer.add_image(
+                    "val/depth_gt",
+                    colorize_depth(batch.depth[:1], batch.valid[:1], **common),
+                    epoch,
+                )
+                writer.add_image(
+                    "val/depth_prediction",
+                    colorize_depth(prediction[:1], batch.valid[:1], **common),
+                    epoch,
+                )
+                visualized = True
+    if not count:
+        raise RuntimeError("validation has no valid depth pixels")
+    values = {
+        "loss": loss_sum / count,
+        **{name: value / count for name, value in metric_sums.items()},
+    }
+    if writer:
+        for name, value in values.items():
+            writer.add_scalar(f"val/{name}", value, epoch)
+    return values
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", default="configs/mvsec_depth.yaml")
+    parser.add_argument(
+        "--dpt-pretrained",
+        default=None,
+        help="override the configured KITTI DPT-head checkpoint",
+    )
+    args = parser.parse_args()
+    cfg = read_yaml(args.config)
+    training, depth_cfg = cfg["training"], cfg["depth"]
+    if not 1 <= int(training["epochs"]) <= 20:
+        raise ValueError("training.epochs must be in [1, 20]")
+    random.seed(training["seed"])
+    np.random.seed(training["seed"])
+    torch.manual_seed(training["seed"])
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    backbone_cfg = read_yaml(cfg["backbone_config"])
+    if int(depth_cfg["max_events"]) != int(depth_cfg["pretrained_max_events"]):
+        raise ValueError("depth.max_events must equal depth.pretrained_max_events")
+    backbone = build_frozen_backbone(backbone_cfg, cfg["pretrained_backbone"])
+    model = EventDepthModel(
+        backbone,
+        event_dim=backbone_cfg["model"]["embed_dim"],
+        patch_size=depth_cfg["patch_size"],
+        min_depth=depth_cfg["min_depth"],
+        max_depth=depth_cfg["max_depth"],
+    ).to(device)
+    report = load_kitti_dpt_head(
+        model.dpt_head, args.dpt_pretrained or depth_cfg["dpt_pretrained"]
+    )
+    print("DPT initialization:", report)
+    train_set = MVSECDepthDataset(
+        cfg["dataset"]["root"],
+        cfg["dataset"]["train_sequences"],
+        event_window_ms=depth_cfg["event_window_ms"],
+        max_events=depth_cfg["max_events"],
+        min_events=depth_cfg["min_events"],
+        frame_stride=cfg["dataset"]["train_frame_stride"],
+        min_depth=depth_cfg["min_depth"],
+        max_depth=depth_cfg["max_depth"],
+    )
+    val_set = MVSECDepthDataset(
+        cfg["dataset"]["root"],
+        cfg["dataset"]["val_sequences"],
+        event_window_ms=depth_cfg["event_window_ms"],
+        max_events=depth_cfg["max_events"],
+        min_events=depth_cfg["min_events"],
+        frame_stride=cfg["dataset"]["val_frame_stride"],
+        min_depth=depth_cfg["min_depth"],
+        max_depth=depth_cfg["max_depth"],
+    )
+    train_loader, val_loader = make_loader(train_set, training, True), make_loader(
+        val_set, training, False
+    )
+    optimizer = AdamW(
+        [p for p in model.parameters() if p.requires_grad],
+        lr=training["lr"],
+        weight_decay=training["weight_decay"],
+        betas=tuple(training["betas"]),
+    )
+    scheduler = CosineAnnealingLR(
+        optimizer, T_max=training["epochs"], eta_min=training["min_lr"]
+    )
+    log_dir = Path(training["log_dir"])
+    log_dir.mkdir(parents=True, exist_ok=True)
+    writer = SummaryWriter(log_dir)
+    print(
+        f"device={device}; train={len(train_set)} val={len(val_set)}; frozen={sum(p.numel() for p in model.backbone.parameters())}"
+    )
+    for epoch in range(1, int(training["epochs"]) + 1):
+        model.train()
+        sums = {"loss": 0.0, "depth_l1": 0.0, "depth_gradient_l1": 0.0}
+        batches = 0
+        for batch in tqdm(train_loader, desc=f"train {epoch}"):
+            batch = batch.to(device)
+            optimizer.zero_grad(set_to_none=True)
+            with autocast(device, training["precision"]):
+                prediction = model(
+                    batch.events,
+                    batch.event_ptr,
+                    batch.window_t0,
+                    batch.window_t1,
+                    batch.sensor_hw,
+                )
+                loss, terms = multiscale_depth_loss(
+                    prediction,
+                    batch.depth,
+                    batch.valid,
+                    gradient_weight=depth_cfg["gradient_weight"],
+                )
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(
+                [p for p in model.parameters() if p.requires_grad],
+                training["grad_clip"],
+            )
+            optimizer.step()
+            sums["loss"] += loss.detach().float().item()
+            sums["depth_l1"] += terms["depth_l1"].item()
+            sums["depth_gradient_l1"] += terms["depth_gradient_l1"].item()
+            batches += 1
+        for name, value in sums.items():
+            writer.add_scalar(f"train/{name}", value / max(1, batches), epoch)
+        metrics = validate(model, val_loader, device, cfg, writer, epoch)
+        scheduler.step()
+        checkpoint = {
+            "epoch": epoch,
+            "model": model.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "scheduler": scheduler.state_dict(),
+            "configuration": cfg,
+            "validation": metrics,
+        }
+        torch.save(checkpoint, log_dir / f"epoch_{epoch:03d}.ckpt")
+        torch.save(checkpoint, log_dir / "last.ckpt")
+        print(
+            "epoch", epoch, {name: round(value, 5) for name, value in metrics.items()}
+        )
+    writer.close()
+
+
+if __name__ == "__main__":
+    main()

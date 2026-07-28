@@ -1,9 +1,4 @@
-from .self_supervised import (
-    SelfSupervisedCriterion,
-    build_future_voxel_targets,
-)
+from .self_supervised import SelfSupervisedCriterion, build_future_voxel_targets
+from .depth import multiscale_depth_loss, depth_metrics
 
-__all__ = [
-    "SelfSupervisedCriterion",
-    "build_future_voxel_targets",
-]
+__all__ = ["SelfSupervisedCriterion", "build_future_voxel_targets", "multiscale_depth_loss", "depth_metrics"]

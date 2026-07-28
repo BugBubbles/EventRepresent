@@ -7,3 +7,7 @@ tqdm>=4.66
 
 # Test dependency
 pytest>=8.0
+
+h5py>=3.10
+matplotlib>=3.8
+easydict>=1.13
