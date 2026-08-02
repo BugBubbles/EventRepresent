@@ -4,7 +4,7 @@ defaults:
 
 training:
   seed: 3407
-  micro_batch_size: 2
+  micro_batch_size: 8
   num_workers: 4
   prefetch_factor: 2
   persistent_workers: true
@@ -20,7 +20,6 @@ training:
   checkpoint_every_steps: 5000
   warmup_steps: 10000
   min_lr: 1.0e-6
-  motion_freeze_steps: 20000
   profile_every_steps: 100
   log_dir: runs/pretrain_m
 ssl:
@@ -40,6 +39,7 @@ ssl:
   spatial_decoder_layers: 4
   spatial_sampling_points: 4
   temporal_decoder_layers: 2
+  time_weight: 1.0
   image_weight_initial: 0.5
   image_weight_ramp_start: 20000
   image_weight_ramp_end: 66667

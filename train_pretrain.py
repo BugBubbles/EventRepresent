@@ -37,7 +37,7 @@ def validate_configuration(configuration, backbone_config):
     if model["embed_dim"] % model["num_heads"]:
         raise ValueError("embed_dim must be divisible by num_heads")
     if model["embed_dim"] % 32:
-        raise ValueError("embed_dim must be divisible by 32 for Motion Neck GroupNorm")
+        raise ValueError("embed_dim must be divisible by 32 for pyramid GroupNorm")
     stochastic_depth = model.get("stochastic_depth_max", 0.0)
     if not 0 <= stochastic_depth < 1:
         raise ValueError("stochastic_depth_max must be in [0,1)")
@@ -45,7 +45,7 @@ def validate_configuration(configuration, backbone_config):
     if pyramid.get("channels", model["embed_dim"]) != model["embed_dim"]:
         raise ValueError("pyramid channels must equal model embed_dim")
     if len(pyramid.get("scales", [2, 4, 8, 16])) != 4:
-        raise ValueError("the current Motion Neck requires four pyramid scales")
+        raise ValueError("the current spatial pyramid requires four scales")
     if not 0 < ssl["mask_ratio"] < 1:
         raise ValueError("mask_ratio must be strictly between zero and one")
     if ssl["patch_size"] <= 0 or ssl["future_bins"] <= 0 or ssl["voxel_px"] <= 0:
@@ -234,6 +234,7 @@ def loss_for_batch(
     ramp_start = ssl_config.get("image_weight_ramp_start", 20000)
     ramp_end = ssl_config.get("image_weight_ramp_end", 66667)
     initial_image_weight = ssl_config.get("image_weight_initial", 0.5)
+    time_weight = ssl_config.get("time_weight", 1.0)
     ramp_progress = min(
         1.0,
         max(0.0, (training_step - ramp_start) / max(1, ramp_end - ramp_start)),
@@ -247,6 +248,7 @@ def loss_for_batch(
         output["image_mask"],
         patch_size=ssl_config.get("patch_size", 16),
         image_weight=image_weight,
+        time_weight=time_weight
     )
     regularizers = output["backbone"].regularizers
     regularizer_weight = (
@@ -277,8 +279,6 @@ def loss_for_batch(
         nonempty_voxel_ratio=(all_counts > 0).float().mean(),
         mean_true_count=all_counts.float().mean(),
         mean_pred_count=predicted_counts.mean(),
-        motion_abs_mean=output["velocity"].float().abs().mean(),
-        motion_abs_max=output["velocity"].float().abs().max(),
     )
     for level, density in enumerate(output["density"]):
         terms[f"splat_occupied_ratio_l{level + 1}"] = (
@@ -328,7 +328,6 @@ def validate(
     global_step,
     writer,
     batches,
-    freeze_steps,
     ssl_config=None,
     precision="fp32",
     total_steps=400000,
@@ -361,8 +360,6 @@ def validate(
                 batch.window_t0,
                 batch.window_t1,
                 batch.sensor_hw,
-                global_step,
-                motion_freeze_steps=freeze_steps,
                 patch_mask=spatial_mask_for_batch(
                     batch, ssl_config or {}, seed=0
                 ),
@@ -447,12 +444,6 @@ def distributed_mean(value):
         value /= distributed.get_world_size()
     return value
 
-
-def clear_frozen_motion_gradients(model):
-    """Prevent AdamW and optimizer state from changing the frozen motion head."""
-    target = model.module if isinstance(model, DistributedDataParallel) else model
-    for parameter in target.neck.motion.parameters():
-        parameter.grad = None
 
 
 def checkpoint(path, model, optimizer, scheduler, global_step, configuration, device):
@@ -599,7 +590,7 @@ def main():
         train_loader.sampler.set_epoch(train_cycle)
     train_iterator = iter(train_loader)
     validation_iterator = iter(validation_loader)
-    validation_batches = len(validation_loader)
+    validation_batches = min(len(validation_loader), training.get("validation_batches", len(validation_loader)))
     progress = tqdm(
         total=total_steps,
         initial=global_step,
@@ -634,9 +625,7 @@ def main():
                 batch.window_t0,
                 batch.window_t1,
                 batch.sensor_hw,
-                global_step,
                 profile=profile_enabled,
-                motion_freeze_steps=training["motion_freeze_steps"],
                 patch_mask=spatial_mask_for_batch(batch, configuration["ssl"]),
             )
             loss, terms = loss_for_batch(
@@ -651,8 +640,6 @@ def main():
             )
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
-        if global_step < training["motion_freeze_steps"]:
-            clear_frozen_motion_gradients(model)
         torch.nn.utils.clip_grad_norm_(model.parameters(), training["grad_clip"])
         optimizer.step()
         scheduler.step()
@@ -682,7 +669,6 @@ def main():
                 global_step,
                 writer,
                 validation_batches,
-                training["motion_freeze_steps"],
                 configuration["ssl"],
                 training.get("precision", "fp32"),
                 total_steps,

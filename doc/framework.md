@@ -1,6 +1,6 @@
 # 当前事件自监督模型框架与数据流
 
-本文描述当前代码真正执行的网络结构，从事件流进入模型开始，经过事件级 embedding、局部 deformable attention、全局 latent attention、运动翘曲与二维 forward splat，直到产生二维多尺度特征，并说明它如何与 `doc/ssl.md` 中的空间 MAE 和时间预测任务连接。
+本文描述当前代码真正执行的网络结构，从事件流进入模型开始，经过事件级 embedding、局部 deformable attention、全局 latent attention、原始坐标的二维 forward splat，直到产生二维多尺度特征，并说明它如何与 `doc/ssl.md` 中的空间 MAE 和时间预测任务连接。
 
 预训练主入口为 `train_pretrain.py`，网络封装为 `models/ssl_model.py` 中的 `EventSSLModel`。代码中的 `EventBackbone` 只编码 visible 事件；完整窗口事件只在伪标签构造时使用。模型不是把稀疏事件简单转换成一张普通灰度图，而是先保持事件级 token，再通过可学习几何采样和 forward splat 产生二维特征金字塔。
 
@@ -24,9 +24,9 @@ GEN1 .dat
           │                       │
           │             ┌─────────┴─────────┐
           │             │                   │
-          │      Temporal SSL Decoder   MotionPyramidNeck
+          │      Temporal SSL Decoder   SpatialPyramidNeck
           │             │                   │
-          │      future voxel output   motion + four-scale splat
+          │      future voxel output   original-coordinate four-scale splat
           │                                     │
           │                             density/CNN/FPN
           │                                     │
@@ -91,10 +91,10 @@ events[event_ptr[b] : event_ptr[b+1]]
 
 `train_pretrain.py::split_visible_future()` 按当前 step 产生 future 比例课程。切点：
 
-\[
+$$
 t_{cut}=t_1-r_f(t_1-t_0),
 \quad r_f\sim Uniform(0.10,r_{max}(step)).
-\]
+$$
 
 `r_max` 在训练前期为 0.20，随后线性增加，达到总训练过程的一半时为 0.50。通过 `searchsorted` 得到：
 
@@ -113,15 +113,15 @@ future  = events[t >  t_cut]
 
 对每个 batch 样本，backbone 在 `EventBackbone.normalize()` 中计算：
 
-\[
+$$
 \bar x=2x/(W-1)-1,
 \quad
 \bar y=2y/(H-1)-1,
-\]
+$$
 
-\[
+$$
 \bar t=2(t-t_0)/(t_1-t_0)-1.
-\]
+$$
 
 坐标顺序为 `(x,y,t)`，全部位于约 `[-1,1]`。KD forest、DGA 相对采样和 temporal pooling 都基于这份归一化坐标。
 
@@ -229,10 +229,10 @@ DGA 实现在 `models/deformable_graph_attention.py`。它不是规则二维卷�
 3. 最后一层为 Tanh，再乘以该 stage 的 `delta`；
 4. 得到 `d` 个连续采样坐标：
 
-\[
+$$
 s_{i,j}=c_i+b_j+\Delta_{i,j},
 \quad j=1,\ldots,d.
-\]
+$$
 
 M 配置使用 `d=4`，base offset 选择正四面体的四个角；L 配置使用 `d=8`，使用立方体八角点。offset 最后一层初始化为 0，因此初始采样点位于固定 base offset。
 
@@ -253,21 +253,21 @@ KD 查询不会跨样本边界，因为 `event_ptr` 同时描述 point set 和 q
 
 邻居到采样点的距离：
 
-\[
+$$
 d_{i,j,k}=\|c_{neighbor}-s_{i,j}\|_2.
-\]
+$$
 
 线性 compact kernel：
 
-\[
+$$
 w_{i,j,k}=max(0,1-d_{i,j,k}/\sigma)\cdot valid_{i,j,k}.
-\]
+$$
 
 归一化：
 
-\[
+$$
 \hat w_{i,j,k}=w_{i,j,k}/(\sum_k w_{i,j,k}+10^{-6}).
-\]
+$$
 
 如果某采样点所有邻域权重都接近 0，key/value 会替换为可学习 `empty` 向量。
 
@@ -298,23 +298,23 @@ Q = Linear_q(x_i)
 
 将 Q、每个采样点的 sampled key/value 按 `heads` 拆分。设 head dimension 为 `dim/heads`：
 
-\[
+$$
 score_{i,h,j}=Q_{i,h}\cdot K_{i,j,h}/\sqrt{dim/heads}+bias_h(x_i).
-\]
+$$
 
 其中 bias 由当前事件 feature 经过 `Linear(dim,heads)` 产生。softmax 在 `d` 个 deformable sampling points 上进行：
 
-\[
+$$
 \alpha_{i,h,j}=softmax_j(score_{i,h,j}).
-\]
+$$
 
 输出：
 
-\[
+$$
 y_i=Linear_{out}\left(
 Concat_h\sum_j\alpha_{i,h,j}V_{i,j,h}
 \right).
-\]
+$$
 
 最后由 LocalLayer 加到事件 residual 上。
 
@@ -328,7 +328,7 @@ kernel_repulsion = non-diagonal sample-point repulsion
 empty_ratio      = empty sampling-point ratio
 ```
 
-`offset_mag` 和 `kernel_repulsion` 会在四个 stage/所有 local layer 上平均，传入 `BackboneOutput.regularizers`。这些正则约束 DGA 采样，不约束运动 Neck 的 velocity。
+`offset_mag` 和 `kernel_repulsion` 会在四个 stage/所有 local layer 上平均，传入 `BackboneOutput.regularizers`。这些正则仅约束 DGA 采样。
 
 ## 6. GlobalLatentBlock：事件与全局 token 的交互
 
@@ -428,28 +428,13 @@ memory = concat(Z4, T4, dim=-1)
 
 这是当前网络将稀疏事件变成二维特征的关键路径。
 
-### 8.1 运动坐标
+### 8.1 原始事件坐标
 
-MotionPyramidNeck 读取最终事件特征 `F4`，预测每个 visible 事件的二维 velocity：
+`SpatialPyramidNeck` 不预测坐标偏移，直接使用每个 visible 事件的原始像素坐标：
 
-```text
-LayerNorm(dim) → Linear(dim,dim) → GELU
-→ Linear(dim,64) → GELU → Linear(64,2) → Tanh
-```
-
-再乘 `radius=32`。参考时间为完整窗口末端 `t1`：
-
-\[
-\Delta\tau_i=clip((t_1-t_i)/(t_1-t_0),0,1.5).
-\]
-
-最终二维坐标：
-
-\[
-q_i=(x_i,y_i)+(u_i,v_i)\Delta\tau_i.
-\]
-
-在 motion freeze 阶段 `velocity` 严格为 0，因此 `q_i` 就是原始事件像素坐标。
+$$
+q_i=(x_i,y_i).
+$$
 
 ### 8.2 每个尺度的 forward splat
 
@@ -457,7 +442,7 @@ q_i=(x_i,y_i)+(u_i,v_i)\Delta\tau_i.
 
 ```text
 scale = 2, 4, 8, 16
-q_s = q / scale
+q_s = (x,y) / scale
 H_s = ceil(H / scale)
 W_s = ceil(W / scale)
 ```
@@ -473,9 +458,9 @@ W_s = ceil(W / scale)
 
 双线性 forward splat 对每个事件最多贡献给相邻四个像素：
 
-\[
+$$
 w_{ir}=max(0,1-|r_x-q_{s,x}|)max(0,1-|r_y-q_{s,y}|).
-\]
+$$
 
 输出：
 
@@ -487,15 +472,15 @@ hard   : [B, 1, H_s, W_s]
 
 特征归一化：
 
-\[
+$$
 A_s=sum/(density+10^{-6}).
-\]
+$$
 
 密度门控：
 
-\[
+$$
 g_s=density/(density+0.25).
-\]
+$$
 
 低密度位置使用每层可学习的 `empty + scale` base feature；高密度位置使用 splat feature。之后把 `log1p(density)` 作为额外通道与 feature 拼接。
 
@@ -634,8 +619,7 @@ negative centroid dx,dy,dt               3
 | `visible` events | 唯一进入 EventBackbone 的事件，防止 temporal target future 直接泄露 |
 | `future` events | 只构造未来 voxel count/density/centroid target |
 | `batch.events` full window | 当前实现用于 TESPEC DynamicImage image target |
-| `F1..F4` | Motion Neck 的多尺度事件特征和 splat 输入 |
-| `F4` | motion velocity prediction 输入 |
+| `F1..F4` | 空间金字塔的多尺度事件特征和 splat 输入 |
 | `Z4,T4` | Temporal SSL Decoder memory |
 | `pyramid[0..3]` | Spatial MAE 多尺度二维 memory |
 | `patch_mask` | 在 splat 后、CNN/FPN 前屏蔽空间信息，同时确定 MAE query |
@@ -648,7 +632,7 @@ negative centroid dx,dy,dt               3
 2. **空间二维特征不是灰度图。** 其来源是事件 feature 的坐标 splat 和 FPN；DynamicImage 只是 image loss target。
 3. **Spatial MAE target 当前来自完整窗口。** 因此空间任务同时包含空间补全和一部分 future 内容预测，不能描述成纯 visible-only inpainting。
 4. **Temporal memory 不经过二维 splat。** 它直接由 latent token 与时间汇聚 token 送入 TemporalDecoder。
-5. **motion regularizer 与 DGA regularizer 不同。** 当前 loss 只加入 `offset_magnitude` 和 `kernel_repulsion`，没有直接速度正则。
+5. **DGA regularizer 只约束 DGA 采样。** 当前 loss 加入 `offset_magnitude` 和 `kernel_repulsion`。
 6. **验证使用确定性中点 future split 和 seed=0 spatial mask。** 这样便于纵向比较，但不是对所有随机 mask 的无偏平均。
 
 ## 12. 精度、梯度与分布式边界
@@ -678,7 +662,7 @@ masked patch MSE
 → CNN/FPN
 → masked splat feature
 → forward splat event feature
-→ MotionPyramidNeck / EventBackbone
+→ SpatialPyramidNeck / EventBackbone
 ```
 
 Temporal 任务的梯度路径为：
@@ -691,7 +675,7 @@ voxel losses
 → EventBackbone
 ```
 
-因此 backbone 同时接受空间和时间任务梯度。motion head 在冻结期被强制置零并清除梯度；解冻后空间 splat 路径可以向它反传。
+因此 backbone 同时接受空间和时间任务梯度；空间 splat 路径直接向空间金字塔和 backbone 反传。
 
 ### 12.3 DDP 与 batch 隔离
 
@@ -714,7 +698,7 @@ DDP 通过 `DistributedSampler` 切分数据，并在日志和验证时 all-redu
 | `models/deformable_graph_attention.py` | KD 邻域、连续采样点、局部多头 attention |
 | `models/latent_global_attention.py` | latent→event、latent self、event→latent attention |
 | `models/event_backbone.py` | 四 stage 事件级 backbone 和 temporal pooling |
-| `models/motion_neck.py` | motion、forward splat、density、mask、FPN |
+| `models/pyramid_neck.py` | 原始坐标 forward splat、density、mask、FPN |
 | `models/spatial_mae.py` | masked 多尺度 deformable spatial decoder |
 | `models/temporal_ssl.py` | future voxel query decoder |
 | `models/ssl_model.py` | 组合 backbone、neck、两个 SSL decoder |
@@ -735,7 +719,7 @@ DDP 通过 `DistributedSampler` 切分数据，并在日志和验证时 all-redu
 5. patch mask 是 `[B,15,19]`，空间 decoder 输出 masked patch 数量一致；
 6. temporal memory 维度为 `[B,80,128]`（M 配置）；
 7. voxel prediction 最后维度为 14；
-8. frozen motion 阶段 motion 参数没有 optimizer 更新；
+8. 空间金字塔的所有参数参与优化器更新；
 9. BF16 forward/backward 的 loss 和 gradient 均有限；
 10. spatial/temporal 两条梯度路径都能到达 backbone；
 11. 验证使用 `val/` 标签，且 iterator 跨调用持续覆盖验证数据；

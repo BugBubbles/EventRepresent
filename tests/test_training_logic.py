@@ -7,7 +7,6 @@ from data.event_dataset import _relative_timestamps
 from data.packed_batch import PackedBatch
 from train_pretrain import (
     build_optimizer,
-    clear_frozen_motion_gradients,
     maximum_future_ratio,
     split_visible_future,
     validate,
@@ -111,25 +110,6 @@ def test_pretrain_configurations_are_internally_consistent():
         validate_configuration(configuration, backbone)
 
 
-def test_motion_freeze_skips_adamw_parameter_updates():
-    class TinyNeckModel(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.neck = nn.Module()
-            self.neck.motion = nn.Linear(2, 2)
-            self.other = nn.Linear(2, 2)
-
-    model = TinyNeckModel()
-    optimizer = torch.optim.AdamW(model.parameters(), lr=0.1, weight_decay=0.1)
-    motion_before = model.neck.motion.weight.detach().clone()
-    other_before = model.other.weight.detach().clone()
-    loss = model.neck.motion.weight.sum() + model.other.weight.sum()
-    loss.backward()
-    clear_frozen_motion_gradients(model)
-    optimizer.step()
-    assert torch.equal(model.neck.motion.weight, motion_before)
-    assert not torch.equal(model.other.weight, other_before)
-
 
 def test_voxel_queries_use_cell_centers():
     centers = normalized_bin_centers(4, torch.device("cpu"))
@@ -188,7 +168,6 @@ def test_validation_statistics_are_weighted_by_sample_count(monkeypatch):
         global_step=1,
         writer=None,
         batches=2,
-        freeze_steps=0,
         ssl_config={"patch_size": 8, "mask_ratio": 0.5},
     )
     expected = torch.tensor(8.0 / 3.0)

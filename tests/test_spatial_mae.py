@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import torch
 
-from models.motion_neck import MotionPyramidNeck
+from models.pyramid_neck import SpatialPyramidNeck
 from strategies import (
     mae_visualization,
     normalized_image_patches,
@@ -88,19 +88,11 @@ def test_raw_splat_mask_blocks_masked_event_features_before_cnn():
     }
     first = SimpleNamespace(event_features=features, **common)
     changed = SimpleNamespace(event_features=changed_features, **common)
-    neck = MotionPyramidNeck(dim=dim).eval()
+    neck = SpatialPyramidNeck(dim=dim).eval()
     patch_mask = torch.tensor([[[True, False], [False, False]]])
-    arguments = (
-        torch.tensor([0.0]),
-        torch.tensor([8.0]),
-        torch.tensor([[32, 32]]),
-    )
+    sensor_hw = torch.tensor([[32, 32]])
     with torch.no_grad():
-        first_pyramid = neck(
-            first, *arguments, training_step=0, freeze_steps=10, patch_mask=patch_mask
-        )[0]
-        changed_pyramid = neck(
-            changed, *arguments, training_step=0, freeze_steps=10, patch_mask=patch_mask
-        )[0]
+        first_pyramid = neck(first, sensor_hw, patch_mask=patch_mask)[0]
+        changed_pyramid = neck(changed, sensor_hw, patch_mask=patch_mask)[0]
     for first_level, changed_level in zip(first_pyramid, changed_pyramid):
         assert torch.allclose(first_level, changed_level, atol=1e-5)

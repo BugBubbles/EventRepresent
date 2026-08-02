@@ -1,6 +1,6 @@
 # 当前自监督学习策略、伪标签与损失说明
 
-本文严格按照当前代码实现描述 GEN1/EventRepresent 的事件流自监督预训练流程。主要入口是 `train_pretrain.py`，伪标签和目标构造位于 `strategies/tespec.py`、`strategies/spatial_mae.py`、`losses/self_supervised.py`，模型结构位于 `models/ssl_model.py`、`models/event_backbone.py`、`models/motion_neck.py`、`models/spatial_mae.py` 和 `models/temporal_ssl.py`。
+本文严格按照当前代码实现描述 GEN1/EventRepresent 的事件流自监督预训练流程。主要入口是 `train_pretrain.py`，伪标签和目标构造位于 `strategies/tespec.py`、`strategies/spatial_mae.py`、`losses/self_supervised.py`，模型结构位于 `models/ssl_model.py`、`models/event_backbone.py`、`models/pyramid_neck.py`、`models/spatial_mae.py` 和 `models/temporal_ssl.py`。
 
 文中“伪标签”特指由同一事件窗口中的事件直接聚合得到的训练目标，不是人工标注，也不是另一个教师网络输出的标签。
 
@@ -13,7 +13,7 @@
         │
         ├── 按时间切分 ──► E_visible ──► EventBackbone
         │                         │
-        │                         ├── MotionPyramidNeck + forward splat
+        │                         ├── SpatialPyramidNeck + forward splat
         │                         │       └── Spatial MAE 预测 DynamicImage patch
         │                         │
         │                         └── latent/temporal feature
@@ -26,16 +26,16 @@
 
 总损失由空间图像重建任务和未来事件预测任务组成：
 
-\[
+$$
 L_{total}=L_{time}+\lambda_{image}L_{image}
           +\lambda_{reg}(L_{offset}+L_{repulsion}).
-\]
+$$
 
 其中：
 
-\[
+$$
 L_{time}=L_{occ}+L_{NB}+0.25L_{density}+2L_{centroid}.
-\]
+$$
 
 训练只使用 `global_step`，没有 epoch 语义。当前 M 配置为 BF16、micro batch size 2、最多 400000 steps、学习率 `2e-4`、warmup 10000 steps，最低学习率 `1e-6`。
 
@@ -89,15 +89,15 @@ s >= S/2        : maximum_ratio = 0.50
 
 每个训练样本实际采样：
 
-\[
+$$
 r_f\sim Uniform(0.10, maximum\_ratio).
-\]
+$$
 
 切点为：
 
-\[
+$$
 t_{cut}=t_1-r_f(t_1-t_0).
-\]
+$$
 
 然后：
 
@@ -129,14 +129,14 @@ future_count  >= 512
 
 对于样本 `b`：
 
-\[
+$$
 x' = 2x/(W-1)-1,
 \quad y' = 2y/(H-1)-1,
-\]
+$$
 
-\[
+$$
 t' = 2(t-t_0)/(t_1-t_0)-1.
-\]
+$$
 
 归一化结果用于 KD forest 和 deformable graph attention。极性 `p` 作为 EventEmbedding 的独立输入。
 
@@ -163,51 +163,11 @@ DGA 以 KD forest 查询局部邻域，并学习采样偏移。当前记录的�
 
 当前 M 配置使用 `embed_dim=64`、4 个 stage、每个 stage 1 个局部层、8 个 attention heads。
 
-## 5. 运动 Neck 与空间特征金字塔
+## 5. 空间特征金字塔
 
-### 5.1 运动预测
+`SpatialPyramidNeck` 不学习坐标偏移；它直接把每个 visible 事件的各 stage 特征按原始像素坐标泼洒到二维网格。
 
-`MotionPyramidNeck` 使用最终 stage 的每事件特征预测二维整窗运动速度：
-
-```text
-LayerNorm(dim)
-Linear(dim, dim)
-GELU
-Linear(dim, 64)
-GELU
-Linear(64, 2)
-Tanh
-```
-
-最后的线性层 weight 和 bias 初始化为 0，因此初始运动为 0。输出乘以 `motion_radius=32`：
-
-\[
-(u_i,v_i)=32\tanh(MLP(f_i)).
-\]
-
-训练前 20000 steps：
-
-```text
-velocity = predicted_velocity * 0
-```
-
-并在 optimizer step 前清除 motion head 的梯度，避免 AdamW 的 weight decay 改变冻结参数。20000 steps 之后运动头正常更新。
-
-参考时间固定为窗口末端 `t_1`。每个事件的归一化时间系数为：
-
-\[
-\Delta\tau_i=clip\left(\frac{t_1-t_i}{t_1-t_0},0,1.5\right).
-\]
-
-实际泼洒坐标：
-
-\[
-(x_i',y_i')=(x_i,y_i)+(u_i,v_i)\Delta\tau_i.
-\]
-
-训练日志中的 `motion_abs_mean` 和 `motion_abs_max` 记录的是 `velocity` 本身，而不是乘过 `\Delta\tau_i` 的实际坐标位移，因此不能直接把它们当成实际翘曲距离。
-
-### 5.2 多尺度 forward splat
+### 5.1 多尺度 forward splat
 
 四个 stage 分别使用尺度 `[2,4,8,16]`。对于尺度 `s`：
 
@@ -216,11 +176,11 @@ H_s = ceil(H/s)
 W_s = ceil(W/s)
 ```
 
-每个事件的特征先经过独立 Linear 投影，再按 `(x_i'/s,y_i'/s)` 使用双线性 forward splat：
+每个事件的特征先经过独立 Linear 投影，再按 `(x_i/s,y_i/s)` 使用双线性 forward splat：
 
-\[
+$$
 w_{ir}=max(0,1-|r_x-x_i'/s|)\,max(0,1-|r_y-y_i'/s|).
-\]
+$$
 
 泼洒产生：
 
@@ -230,16 +190,16 @@ w_{ir}=max(0,1-|r_x-x_i'/s|)\,max(0,1-|r_y-y_i'/s|).
 
 归一化特征为：
 
-\[
+$$
 \hat a = a/(d+10^{-6}).
-\]
+$$
 
 代码进一步使用：
 
-\[
+$$
 g=d/(d+0.25),
 \quad p=g\hat a+(1-g)(empty+scale).
-\]
+$$
 
 随后把 `p` 与 `log1p(d)` 拼接，经每尺度 density 1×1 convolution、BasicStem，并从粗尺度向细尺度进行 FPN 式融合，得到 `pyramid[0..3]`。
 
@@ -286,9 +246,9 @@ spatial_mask_for_batch(..., seed=0)
 
 TESPEC long-accumulated 状态在每个 batch 样本内从零初始化。设第 `k` 个非空 5 ms 时间 bin 的像素 signed accumulation 为：
 
-\[
+$$
 s_k(x,y)=N_{positive,k}(x,y)-N_{negative,k}(x,y).
-\]
+$$
 
 当前配置：
 
@@ -303,21 +263,21 @@ max_abs_value: 10.0
 
 该 bin 的 signed event 总量为：
 
-\[
+$$
 n_k=\sum_{x,y}|s_k(x,y)|.
-\]
+$$
 
 衰减系数：
 
-\[
+$$
 \beta_k=\exp\left(-f_c\frac{n_k}{N_0}\Delta t\right).
-\]
+$$
 
 状态更新：
 
-\[
+$$
 I_k=clip(\beta_kI_{k-1}+s_k,-10,10).
-\]
+$$
 
 代码只遍历实际存在的非空 bin。空 bin 的更新为恒等映射，因此跳过不会改变结果。状态、signed accumulation 和指数计算使用 FP32；事件按每个样本独立处理，不跨数据集窗口传递 state。
 
@@ -325,9 +285,9 @@ I_k=clip(\beta_kI_{k-1}+s_k,-10,10).
 
 DynamicImage 原始状态 `I` 不是直接作为普通灰度图进行 MSE。首先按 `16×16` patch 划分并对每个 patch 独立标准化：
 
-\[
+$$
 \tilde I_p=(I_p-\mu_p)/\sqrt{Var(I_p)+10^{-6}}.
-\]
+$$
 
 边缘不整除的图像先使用 replicate padding，loss 计算前保留原始图像区域。
 
@@ -356,9 +316,9 @@ SpatialMAE 为每个 masked patch 建立：
 
 设 `P_mask` 为预测 patch，`T_mask` 为标准化目标 patch：
 
-\[
+$$
 L_{image}=MSE(P_{mask},T_{mask}).
-\]
+$$
 
 只在 `mask=True` patch 上计算，不对 visible patch 直接计算 loss。代码会显式检查预测和目标 shape 一致，否则立即报错。
 
@@ -396,18 +356,18 @@ voxel_count = 8 × 15 × 19 = 2280
 
 空间索引：
 
-\[
+$$
 x_{bin}=clamp(\lfloor x/16\rfloor,0,18),
 \quad y_{bin}=clamp(\lfloor y/16\rfloor,0,14).
-\]
+$$
 
 时间索引：
 
-\[
+$$
 t_{bin}=clamp\left(
 \left\lfloor\frac{t-t_{cut}}{t_1-t_{cut}}8\right\rfloor,
 0,7\right).
-\]
+$$
 
 极性映射为：
 
@@ -420,9 +380,9 @@ channel 1: negative events
 
 每个事件按整数 `(time_bin,y_bin,x_bin,polarity)` 进入一个 voxel：
 
-\[
+$$
 C[v,p]=\sum_{i\in v,p}1.
-\]
+$$
 
 该 count target 用于 occupancy 和 Negative-Binomial count loss。
 
@@ -430,10 +390,10 @@ C[v,p]=\sum_{i\in v,p}1.
 
 为了保留连续坐标，代码还把每个事件的归一化坐标分配到相邻的最多 8 个体素。对每个轴使用 lower coordinate 与 fractional part，三轴权重相乘：
 
-\[
+$$
 w_{abc}=w_x(a)w_y(b)w_t(c),
 \quad a,b,c\in\{0,1\}.
-\]
+$$
 
 靠近边界的坐标通过 clamp 合并到边界 voxel，因此不会因越界丢失质量。该 density target 使用连续坐标，不等于 hard count。
 
@@ -441,15 +401,15 @@ w_{abc}=w_x(a)w_y(b)w_t(c),
 
 每个事件相对于其 hard voxel 中心计算归一化 offset：
 
-\[
+$$
 o_i=\frac{(x_i,y_i,t_i)-(x_c,y_c,t_c)}{(16,16,\Delta t/8)}.
-\]
+$$
 
 对每个 voxel、每个 polarity 累加 offset，再除以该 polarity 的 count：
 
-\[
+$$
 \bar o[v,p]=\frac{\sum_{i\in v,p}o_i}{max(C[v,p],1)}.
-\]
+$$
 
 `valid_centroids = counts > 0`，因此空 voxel 不参与 centroid MSE。
 
@@ -496,16 +456,16 @@ concat(latent_features[-1], temporal_features[-1])
 
 对每个 polarity：
 
-\[
+$$
 y_{occ}=1[C[v,p]>0].
-\]
+$$
 
 预测使用 logits，调用 `binary_cross_entropy_with_logits`。正样本权重为：
 
-\[
+$$
 pos\_weight=clip\left(
 \frac{N_{empty}}{max(N_{nonempty},1)},1,20\right).
-\]
+$$
 
 正负 polarity 的 BCE 相加。
 
@@ -513,19 +473,19 @@ pos\_weight=clip\left(
 
 count prediction 的前两个参数和 dispersion 参数先经过 softplus：
 
-\[
+$$
 \mu=softplus(z_{mean})+10^{-4},
 \quad r=softplus(z_{disp})+10^{-4}.
-\]
+$$
 
 两者均 clamp 到最大 `1e4`。代码在 FP32 中计算：
 
-\[
+$$
 \log P(C|\mu,r)=
 \log\Gamma(C+r)-\log\Gamma(r)-\log\Gamma(C+1)
 +r(\log r-\log(r+\mu))
 +C(\log\mu-\log(r+\mu)).
-\]
+$$
 
 只在对应 polarity 的 `C>0` voxel 上取负对数似然；每个 polarity 的 NB loss 取平均，再对样本平均。
 
@@ -533,9 +493,9 @@ count prediction 的前两个参数和 dispersion 参数先经过 softplus：
 
 density prediction 先 softplus，预测和 target 都取 `log1p`：
 
-\[
+$$
 L_{density,p}=SmoothL1(\log(1+softplus(z_{density,p})),\log(1+D_p)).
-\]
+$$
 
 两种 polarity 的 density loss 相加。空 voxel 也参与该项，因此该项会抑制没有事件位置的虚假密度。
 
@@ -543,10 +503,10 @@ L_{density,p}=SmoothL1(\log(1+softplus(z_{density,p})),\log(1+D_p)).
 
 只对 `valid_centroids` 位置计算每种 polarity 的 3D centroid MSE：
 
-\[
+$$
 L_{centroid,p}=MSE(\hat o_{v,p},\bar o_{v,p}),
 \quad C[v,p]>0.
-\]
+$$
 
 正负 polarity 的 centroid loss 相加。
 
@@ -554,9 +514,9 @@ L_{centroid,p}=MSE(\hat o_{v,p},\bar o_{v,p}),
 
 代码实际使用：
 
-\[
+$$
 L_{time}=L_{occ}+L_{NB}+0.25L_{density}+2L_{centroid}.
-\]
+$$
 
 因此 centroid 的梯度权重最高，density 的显式系数最低；但每个 component 内部是否使用两 polarity 的和或平均，必须以上述实现为准：occupancy 相加、NB 两 polarity 平均、density 相加、centroid 相加。
 
@@ -593,24 +553,24 @@ regularizers["kernel_repulsion"]
 
 step 达到 `regularizer_start_steps=66667` 后，额外加入：
 
-\[
+$$
 10^{-4}(L_{offset}+L_{repulsion}).
-\]
+$$
 
-这两个正则约束的是 deformable graph attention 的采样偏移和采样点排斥，不是 motion neck 的速度。因此当前代码没有直接的 motion magnitude、motion smoothness 或 motion saturation 正则。
+这两个正则仅约束 deformable graph attention 的采样偏移和采样点排斥。
 
 ### 10.3 最终实现形式
 
 实际实现顺序为：
 
 1. `criterion()` 返回：
-   \[
+   $$
    L_{criterion}=L_{time}+\lambda_{image}L_{image}
-   \]
+   $$
 2. `loss_for_batch()` 再加：
-   \[
+   $$
    L_{final}=L_{criterion}+10^{-4}(L_{offset}+L_{repulsion})
-   \]
+   $$
    （只有达到 regularizer start step 后）。
 
 记录的 `terms["total"]` 是加入 regularizer 后的 loss；`terms["time_total"]` 和 `terms["image_mse"]` 是未将 image weight 混入各自命名的子项。
@@ -625,7 +585,6 @@ step 达到 `regularizer_start_steps=66667` 后，额外加入：
 
 ```text
 loss.backward()
-清除冻结 motion head 梯度（冻结阶段）
 grad_clip_norm=1.0
 optimizer.step()
 scheduler.step()
@@ -655,7 +614,6 @@ CUDA 且配置为 `bf16` 时使用 `torch.autocast(dtype=torch.bfloat16)`。需�
 - `LOCAL_RANK` 只用于选择 CUDA device；
 - loss 和 term 在 rank 间 all-reduce 后再归一化。
 
-冻结的 motion head 仍保持在 autograd 图中，在冻结阶段输出严格为零，并手动清理其 gradient，以防 optimizer state/weight decay 改变参数。
 
 ## 12. 验证流程与可视化
 
@@ -671,10 +629,10 @@ CUDA 且配置为 `bf16` 时使用 `torch.autocast(dtype=torch.bfloat16)`。需�
 
 验证 batch 数不会永久固定为 loader 开头的前若干 batch。主训练逻辑根据剩余验证次数自动计算：
 
-\[
+$$
 validation\_batches\ge
 ceil(\frac{len(validation\_loader)}{remaining\_validation\_runs}).
-\]
+$$
 
 因此多次验证会持续覆盖整个验证 loader。
 
@@ -694,8 +652,6 @@ train/visible_events
 train/future_events
 train/mean_true_count
 train/mean_pred_count
-train/motion_abs_mean
-train/motion_abs_max
 train/splat_occupied_ratio_l1..l4
 train/offset_magnitude
 train/kernel_repulsion
@@ -726,7 +682,7 @@ val/spatial_mask
 
 恢复训练时会恢复 optimizer、scheduler、step 和 RNG。加载纯权重则只加载 `model` state。
 
-由于当前代码包含 backbone、motion neck、spatial MAE 和 temporal decoder 的完整结构，checkpoint 必须和对应模型结构严格匹配。结构改变后不应强行 resume 旧 checkpoint。
+由于当前代码包含 backbone、空间金字塔、spatial MAE 和 temporal decoder 的完整结构，checkpoint 必须和对应模型结构严格匹配。结构改变后不应强行 resume 旧 checkpoint。
 
 ## 14. 当前实现的关键边界与解释注意事项
 
@@ -740,26 +696,16 @@ image_targets = dynamic_image_for_batch(batch, ssl_config)
 
 使用的是完整 `batch.events`。模型 backbone 使用的是 `visible`。所以空间 MAE target 含有 future 事件，而空间 decoder 没有直接看到这些 future 事件。这是当前实现的联合时空自监督设计，但它不等价于“只对 visible DynamicImage 做空间补全”。
 
-### 14.2 Motion 没有直接真值监督
 
-motion head 没有 flow ground truth，也没有显式 motion magnitude/smoothness loss。它只能通过 forward splat、空间 MAE 和后续 FPN 的重建梯度学习。因此：
-
-- `motion_abs_max=32` 只说明某些 velocity 分量达到 `tanh×32` 的上限；
-- `motion_abs_mean` 是全事件全坐标分量平均值，不是最大值；
-- 日志中的 velocity 不是最终 `velocity×DeltaTau` 实际位移；
-- motion saturation 不能单独证明 forward splat 无效。
-
-评估 motion 时应同时记录实际位移、饱和比例、splat occupied ratio 和零运动消融。
-
-### 14.3 MAE 图像不是绝对灰度图
+### 14.2 MAE 图像不是绝对灰度图
 
 DynamicImage 是 signed event accumulation，之后又执行逐 patch 标准化。`val/dynamic_image_target` 和组合图处于 loss domain，不保留全局亮度和 patch 间绝对尺度；`val/dynamic_image_raw_target` 才是未标准化的 TESPEC 状态显示，但也不是普通相机灰度真值。
 
-### 14.4 验证 mask 固定
+### 14.3 验证 mask 固定
 
 固定 seed 有利于比较模型在同一遮挡位置上的变化，但不适合单独估计对所有随机 mask 的期望性能。若要无偏地评估 mask 泛化，需要额外运行多个 seed 或将验证 loss 与可视化 mask 分离。
 
-### 14.5 Total loss 的含义
+### 14.4 Total loss 的含义
 
 必须同时观察：
 
@@ -783,7 +729,6 @@ train/regularizer_weight
 - voxel density 三线性分配在边界 clamp 后质量不丢失；
 - NB、density、centroid 在 FP32/BF16 下保持有限；
 - 两个 polarity 的 occupancy/count/density/centroid 通道都参与损失；
-- 冻结 motion head 阶段参数和 optimizer update 不发生变化；
 - DDP 下所有 rank 完成 reduction，不能出现未完成 reduction；
 - 验证 iterator 跨调用推进并覆盖整个验证 loader；
 - TensorBoard 使用 `val/` 前缀并输出原始 DynamicImage、标准化 target、预测组合图和 mask。

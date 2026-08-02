@@ -1,7 +1,7 @@
 import torch
 from torch import nn
 from .event_backbone import EventBackbone
-from .motion_neck import MotionPyramidNeck
+from .pyramid_neck import SpatialPyramidNeck
 from .spatial_mae import SpatialMAEDecoder
 from .temporal_ssl import TemporalSSLDecoder
 from ops.profiling import PerformanceProfile
@@ -44,7 +44,7 @@ class EventSSLModel(nn.Module):
             dropout=dropout,
             stochastic_depth_max=stochastic_depth_max,
         )
-        self.neck = MotionPyramidNeck(dim=embed_dim)
+        self.neck = SpatialPyramidNeck(dim=embed_dim)
         self.temporal_decoder = TemporalSSLDecoder(
             embed_dim,
             num_heads,
@@ -70,10 +70,8 @@ class EventSSLModel(nn.Module):
         t0,
         t1,
         hw,
-        training_step=0,
         profile=False,
         run_neck=True,
-        motion_freeze_steps=133333,
         patch_mask=None,
     ):
         profiler = PerformanceProfile(profile)
@@ -83,13 +81,9 @@ class EventSSLModel(nn.Module):
             if patch_mask is None:
                 raise ValueError("patch_mask is required when the spatial MAE neck runs")
             with profiler.scope("neck/total", events.device):
-                pyramid, xy, velocity, density, pyramid_masks = self.neck(
+                pyramid, density, pyramid_masks = self.neck(
                     out,
-                    t0,
-                    t1,
                     hw,
-                    training_step,
-                    motion_freeze_steps,
                     patch_mask,
                 )
             with profiler.scope("spatial_mae/total", events.device):
@@ -98,8 +92,6 @@ class EventSSLModel(nn.Module):
                 )
         else:
             pyramid, pyramid_masks = [], []
-            xy = events.new_empty((len(events), 2))
-            velocity = events.new_empty((len(events), 2))
             density = []
             image_predictions = None
             image_mask = None
@@ -133,8 +125,6 @@ class EventSSLModel(nn.Module):
         return {
             "backbone": out,
             "pyramid": pyramid,
-            "warped_xy": xy,
-            "velocity": velocity,
             "density": density,
             "pyramid_masks": pyramid_masks,
             "voxel_predictions": torch.stack(voxel_predictions),

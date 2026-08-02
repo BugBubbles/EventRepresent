@@ -1,6 +1,7 @@
 defaults:
   backbone: configs/backbone_l.yaml
   dataset: configs/dataset_gen1.yaml
+
 training:
   seed: 3407
   micro_batch_size: 1
@@ -17,9 +18,7 @@ training:
   total_steps: 4000000
   log_every_steps: 10
   validation_every_steps: 5000
-  validation_batches: 20
   checkpoint_every_steps: 5000
-  motion_freeze_steps: 133333
   profile_every_steps: 100
   log_dir: runs/pretrain_l
 ssl:

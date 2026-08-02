@@ -9,7 +9,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from losses import SelfSupervisedCriterion, build_future_voxel_targets
 from models import EventSSLModel
 from strategies import build_dynamic_image_targets, random_patch_mask
-from train_pretrain import checkpoint, clear_frozen_motion_gradients, training_autocast
+from train_pretrain import checkpoint, training_autocast
 
 local_rank = int(os.environ["LOCAL_RANK"])
 rank = int(os.environ["RANK"])
@@ -24,14 +24,13 @@ model = DDP(model, device_ids=[local_rank])
 criterion = SelfSupervisedCriterion()
 optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4, weight_decay=0.05)
 scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda _: 1.0)
-motion_initial = [p.detach().clone() for p in model.module.neck.motion.parameters()]
 for step in range(2):
     count = 256
     full = torch.cat((torch.rand(count, 2, device=device) * 31, torch.linspace(0, 50000, count, device=device)[:, None], torch.where(torch.rand(count, 1, device=device) > 0.5, 1.0, -1.0)), 1)
     visible_count = 200
     shape = torch.tensor([[32, 32]], device=device)
     with training_autocast(device, "bf16"):
-        output = model(full[:visible_count], torch.tensor([0, visible_count], device=device), torch.tensor([0.0], device=device), torch.tensor([50000.0], device=device), shape, training_step=step, motion_freeze_steps=1, patch_mask=random_patch_mask(1, 32, 32, 8, 0.5, device))
+        output = model(full[:visible_count], torch.tensor([0, visible_count], device=device), torch.tensor([0.0], device=device), torch.tensor([50000.0], device=device), shape, patch_mask=random_patch_mask(1, 32, 32, 8, 0.5, device))
         future_targets = build_future_voxel_targets(full[visible_count:], torch.tensor([0, count-visible_count], device=device), torch.tensor([full[visible_count-1, 2]], device=device), torch.tensor([50000.0], device=device), shape, voxel_size=8, time_bins=4)
         image_target = build_dynamic_image_targets(full, torch.tensor([0, count], device=device), shape)
         loss, _ = criterion(output["voxel_predictions"], future_targets, output["image_predictions"], image_target, output["image_mask"], patch_size=8)
@@ -44,14 +43,8 @@ for step in range(2):
         raise RuntimeError(f"rank={rank} missing={missing} nonfinite={nonfinite}")
     if model.module.backbone.pool_proj.weight.grad.float().abs().sum() == 0:
         raise RuntimeError("temporal pool received only zero gradients")
-    if step == 0:
-        clear_frozen_motion_gradients(model)
     optimizer.step()
     scheduler.step()
-    if step == 0:
-        for before, after in zip(motion_initial, model.module.neck.motion.parameters()):
-            if not torch.equal(before, after):
-                raise RuntimeError("motion parameter changed during frozen step")
 checkpoint_path = Path("/tmp/dst2_ddp_bf16_smoke.ckpt")
 checkpoint(checkpoint_path, model, optimizer, scheduler, 2, {"smoke_test": True}, device)
 dist.barrier()

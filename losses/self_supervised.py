@@ -130,6 +130,7 @@ class SelfSupervisedCriterion(nn.Module):
         image_mask=None,
         patch_size=16,
         image_weight=1.0,
+        time_weight=1.0,
     ):
         loss_zero = voxel_predictions.float().sum() * 0
         component_losses = {
@@ -240,7 +241,7 @@ class SelfSupervisedCriterion(nn.Module):
             image_loss = functional.mse_loss(
                 image_prediction, selected_targets.to(image_prediction.dtype)
             )
-        total_loss = time_loss + image_weight * image_loss
+        total_loss = time_weight * time_loss + image_weight * image_loss
         component_losses["time_total"] = time_loss
         component_losses["image_mse"] = image_loss
         component_losses["total"] = total_loss

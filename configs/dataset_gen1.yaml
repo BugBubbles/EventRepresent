@@ -1,5 +1,5 @@
 dataset:
-  root: /home/temp/EBMV2026/gen1
+  root: /tmp/gen1
   split: train
   sensor_hw: [240, 304]
   min_events: 4096

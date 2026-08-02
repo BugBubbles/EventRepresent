@@ -1,6 +1,6 @@
 # EventRepresent / dst2
 
-基于原始事件点的自监督事件描述器预训练工程。GEN1 事件先由局部可变形图注意力和全局 latent token 编码，再由 Motion Neck 构建二维多尺度特征；时间分支预测未来事件体素，空间分支以 TESPEC `DynamicImage` 为目标执行 masked autoencoding。
+基于原始事件点的自监督事件描述器预训练工程。GEN1 事件先由局部可变形图注意力和全局 latent token 编码，再按原始事件坐标构建二维多尺度特征；时间分支预测未来事件体素，空间分支以 TESPEC `DynamicImage` 为目标执行 masked autoencoding。
 
 详细说明：
 
@@ -10,7 +10,7 @@
 
 ## 当前实现范围
 
-已实现 GEN1 `.dat` 内存映射读取、uint32 时间戳解绕、packed batch、参考/CUDA 算子、四阶段事件 Backbone、Global Latent Attention、真实受监督的 temporal pooling、两层未来体素 decoder、带 raw-splat 防泄露 mask 的 Motion Neck、多尺度 deformable spatial MAE、TESPEC long-accumulated `DynamicImage`、BF16、单/多卡训练、TensorBoard、checkpoint 和描述器导出。
+已实现 GEN1 `.dat` 内存映射读取、uint32 时间戳解绕、packed batch、参考/CUDA 算子、四阶段事件 Backbone、Global Latent Attention、真实受监督的 temporal pooling、两层未来体素 decoder、带 raw-splat 防泄露 mask 的空间特征金字塔、多尺度 deformable spatial MAE、TESPEC long-accumulated `DynamicImage`、BF16、单/多卡训练、TensorBoard、checkpoint 和描述器导出。
 
 模型结构位于 `models/`；随机 mask、DynamicImage 目标和可视化等训练策略位于 `strategies/`，两者不混放。
 
