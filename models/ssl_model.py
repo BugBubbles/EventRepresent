@@ -82,9 +82,10 @@ class EventSSLModel(nn.Module):
                 raise ValueError("patch_mask is required when the spatial MAE neck runs")
             with profiler.scope("neck/total", events.device):
                 pyramid, density, pyramid_masks = self.neck(
-                    out,
+                    out.event_features,
                     hw,
-                    patch_mask,
+                    out.visible_coords_pixel[:, :2],
+                    out.event_ptr,
                 )
             with profiler.scope("spatial_mae/total", events.device):
                 image_predictions, image_mask = self.spatial_decoder(

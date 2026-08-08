@@ -11,22 +11,24 @@ def main():
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     arguments = parser.parse_args()
-    checkpoint = torch.load(
-        arguments.checkpoint, map_location="cpu", weights_only=False
-    )
-    state_dict = checkpoint.get("model", checkpoint)
+    checkpoint = torch.load(arguments.checkpoint, map_location="cpu", weights_only=True)
+    state_dict = checkpoint.get("student", checkpoint.get("model", checkpoint.get("state_dict", checkpoint)))
     cleaned_state = {
         key.removeprefix("module."): value for key, value in state_dict.items()
     }
-    descriptor_state = {
-        key: value
-        for key, value in cleaned_state.items()
-        if key.startswith(("backbone.", "neck."))
-    }
+    descriptor_state = {}
+    for key, value in cleaned_state.items():
+        if key.startswith("student_encoder."):
+            key = key.removeprefix("student_encoder.")
+        if key.startswith(("backbone.", "neck.")):
+            descriptor_state[key] = value
+    if not descriptor_state:
+        raise ValueError("checkpoint does not contain a compatible event encoder")
     arguments.output.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
         {
-            "format": "event_descriptor_v1",
+            "format": "event_descriptor_v2",
+            "model": descriptor_state,
             "state_dict": descriptor_state,
             "components": ["backbone", "neck"],
         },

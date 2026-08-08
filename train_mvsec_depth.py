@@ -149,13 +149,13 @@ def main():
     backbone_cfg = read_yaml(cfg["backbone_config"])
     if int(depth_cfg["max_events"]) != int(depth_cfg["pretrained_max_events"]):
         raise ValueError("depth.max_events must equal depth.pretrained_max_events")
-    backbone = build_backbone(
+    backbone, neck = build_backbone(
         backbone_cfg, cfg["pretrained_backbone"], depth_cfg["frozen_backbone"]
     )
     model = EventDepthModel(
         backbone,
-        event_dim=backbone_cfg["model"]["embed_dim"],
-        patch_size=depth_cfg["patch_size"],
+        neck,
+        patch_size=depth_cfg.get("patch_size", 16),
         min_depth=depth_cfg["min_depth"],
         max_depth=depth_cfg["max_depth"],
     ).to(device)

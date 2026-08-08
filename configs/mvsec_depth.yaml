@@ -1,10 +1,9 @@
-pretrained_backbone: runs/pretrain_m/step_0350000.ckpt
+pretrained_backbone: runs/distill_m_wo_gamma_beta/model_0090000.ckpt
 backbone_config: configs/backbone_m.yaml
 depth:
   # Strictly compatible with pretrained/dinov2_vitl14_kitti_dpt_head.pth.
   dpt_pretrained: pretrained/dinov2_vitl14_kitti_dpt_head.pth
-  frozen_backbone: False
-  patch_size: 16
+  frozen_backbone: true
   event_window_ms: 20.0
   max_events: 30000
   pretrained_max_events: 30000
@@ -30,5 +29,5 @@ training:
   weight_decay: 0.01
   grad_clip: 1.0
   precision: bf16
-  log_dir: runs/mvsec_depth_fullft
+  log_dir: runs/mvsec_depth_w_neck
   log_interval: 10

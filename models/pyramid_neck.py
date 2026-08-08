@@ -19,6 +19,21 @@ class BasicStem(nn.Module):
     def forward(self, features):
         return self.activation(features + self.residual(features))
 
+class SpatialMapRMSNorm(nn.Module):
+    """Parameter-free RMSNorm over C×H×W for NCHW spatial features."""
+
+    def __init__(self, eps: float | None = 1e-6):
+        super().__init__()
+        self.eps = eps
+        self.scale = nn.Parameter(torch.tensor(1.0))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.ndim != 4:
+            raise ValueError(
+                f"Expected a 4D NCHW tensor, got shape={tuple(x.shape)}"
+            )
+
+        return nn.functional.rms_norm(x, normalized_shape=list(x.shape[1:]), weight=None, eps=self.eps) * self.scale
 
 class SpatialPyramidNeck(nn.Module):
     """Splat event features at their observed coordinates into an FPN pyramid."""
@@ -33,38 +48,40 @@ class SpatialPyramidNeck(nn.Module):
         self.density = nn.ModuleList([nn.Conv2d(dim + 1, dim, 1) for _ in scales])
         self.stem = nn.ModuleList([BasicStem(dim) for _ in scales])
         self.fuse = nn.ModuleList([nn.Conv2d(dim, dim, 3, 1, 1) for _ in scales[:-1]])
-
-    def forward(self, out, hw, patch_mask=None):
-        coordinates = out.visible_coords_pixel[:, :2]
+        self.output_norm = nn.ModuleList([SpatialMapRMSNorm() for _ in scales])
+    
+    def forward(self, event_features, hw, coordinates, event_ptr):
         raw_features, densities, pyramid_masks = [], [], []
         for level, (scale, projection) in enumerate(zip(self.scales, self.proj)):
             height = max(1, int(torch.ceil(hw[:, 0].float().max() / scale)))
             width = max(1, int(torch.ceil(hw[:, 1].float().max() / scale)))
             accumulated, density, _ = forward_splat_bilinear(
-                projection(out.event_features[level]), coordinates / scale,
-                out.event_ptr, (height, width),
+                projection(event_features[level]), coordinates / scale,
+                event_ptr, (height, width),
             )
             normalized = accumulated / (density + 1e-6)
             confidence = density / (density + 0.25)
             empty_features = self.empty[level][None, :, None, None] + self.scale[level][None, :, None, None]
             features = confidence * normalized + (1 - confidence) * empty_features
-            if patch_mask is not None:
-                level_mask = nn.functional.interpolate(patch_mask[:, None].float(), size=(height, width), mode="nearest")
-                level_mask = nn.functional.max_pool2d(level_mask, kernel_size=3, stride=1, padding=1).bool()
-                features = torch.where(level_mask, self.mask_embedding[level][None, :, None, None], features)
-                density = density.masked_fill(level_mask, 0)
-                pyramid_masks.append(level_mask[:, 0])
-            else:
-                pyramid_masks.append(torch.zeros(len(hw), height, width, dtype=torch.bool, device=features.device))
+            pyramid_masks.append(torch.zeros(len(hw), height, width, dtype=torch.bool, device=features.device))
             raw_features.append(self.density[level](torch.cat((features, density.log1p()), 1)))
             densities.append(density)
-
         pyramid = [None] * len(self.scales)
         top = None
         for level in range(len(self.scales) - 1, -1, -1):
             features = self.stem[level](raw_features[level])
+
             if top is not None:
-                features = self.fuse[level](features + nn.functional.interpolate(top, size=features.shape[-2:], mode="bilinear", align_corners=False))
+                top_up = nn.functional.interpolate(
+                    top,
+                    size=features.shape[-2:],
+                    mode="bilinear",
+                    align_corners=False,
+                )
+                features = self.fuse[level](features + top_up)
+
+            features = self.output_norm[level](features)
+
             pyramid[level] = features
             top = features
         return pyramid, densities, pyramid_masks

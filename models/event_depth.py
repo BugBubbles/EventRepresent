@@ -8,67 +8,74 @@ from torch import nn
 import torch.nn.functional as functional
 from .event_backbone import EventBackbone
 from .kitti_dpt import KittiDPTHead
-from ops.reference import forward_splat_bilinear
+from .pyramid_neck import SpatialPyramidNeck
 
 
-class EventPyramidAdapter(nn.Module):
-    def __init__(self, event_dim, scales=(2, 4, 8, 16), patch_size=16):
+class DPTSpatialAdapter(nn.Module):
+    """Map frozen spatial-neck maps to DPT's 1024-channel token interface."""
+
+    def __init__(self, in_channels=128, out_channels=1024, hidden_channels=256):
         super().__init__()
-        self.scales, self.patch_size = tuple(scales), int(patch_size)
-        self.adapters = nn.ModuleList(
+        self.layers = nn.ModuleList(
             [
                 nn.Sequential(
-                    nn.Conv2d(event_dim + 1, event_dim * 2, 3, padding=1),
-                    nn.GroupNorm(8, event_dim * 2),
+                    nn.Conv2d(in_channels, hidden_channels, 1, bias=False),
+                    nn.GroupNorm(32, hidden_channels),
                     nn.GELU(),
-                    nn.Conv2d(event_dim * 2, 1024, 1),
+                    nn.Conv2d(hidden_channels, out_channels, 1),
                 )
-                for _ in scales
+                for _ in range(4)
             ]
         )
 
-    def forward(self, features, xy, event_ptr, sensor_hw):
-        patch_h = (int(sensor_hw[:, 0].max()) + self.patch_size - 1) // self.patch_size
-        patch_w = (int(sensor_hw[:, 1].max()) + self.patch_size - 1) // self.patch_size
+    def forward(self, pyramid, sensor_hw, patch_size):
+        patch_h = (int(sensor_hw[:, 0].max()) + patch_size - 1) // patch_size
+        patch_w = (int(sensor_hw[:, 1].max()) + patch_size - 1) // patch_size
         tokens = []
-        for feature, scale, adapter in zip(features, self.scales, self.adapters):
-            height = max(1, (int(sensor_hw[:, 0].max()) + scale - 1) // scale)
-            width = max(1, (int(sensor_hw[:, 1].max()) + scale - 1) // scale)
-            sums, density, _ = forward_splat_bilinear(
-                feature, xy / scale, event_ptr, (height, width)
+        for features, adapter in zip(pyramid, self.layers):
+            features = functional.interpolate(
+                features, (patch_h, patch_w), mode="bilinear", align_corners=False
             )
-            spatial = functional.interpolate(
-                torch.cat((sums / density.clamp_min(1e-6), density.log1p()), 1),
-                (patch_h, patch_w),
-                mode="bilinear",
-                align_corners=False,
-            )
-            tokens.append(adapter(spatial).flatten(2).transpose(1, 2))
+            tokens.append(adapter(features).flatten(2).transpose(1, 2))
         return tokens, patch_h, patch_w
 
 
 class EventDepthModel(nn.Module):
     def __init__(
-        self, backbone, event_dim, patch_size=16, min_depth=0.1, max_depth=80.0
+        self,
+        backbone: EventBackbone,
+        neck: SpatialPyramidNeck,
+        patch_size=16,
+        min_depth=0.1,
+        max_depth=80.0,
     ):
         super().__init__()
         self.backbone = backbone
-        self.adapter = EventPyramidAdapter(event_dim, patch_size=patch_size)
+        self.neck = neck
+        self.spatial_adapter = DPTSpatialAdapter(
+            in_channels=backbone.dim,
+            out_channels=1024,
+        )
         self.dpt_head = KittiDPTHead()
+        self.patch_size = int(patch_size)
         self.min_depth, self.max_depth = float(min_depth), float(max_depth)
 
     def train(self, mode=True):
         super().train(mode)
         self.backbone.eval()
+        self.neck.eval()
         return self
 
     def forward(self, events, event_ptr, window_t0, window_t1, sensor_hw):
         encoded = self.backbone(events, event_ptr, window_t0, window_t1, sensor_hw)
-        tokens, patch_h, patch_w = self.adapter(
+        pyramid, _, _ = self.neck(
             encoded.event_features,
+            sensor_hw,
             encoded.visible_coords_pixel[:, :2],
             encoded.event_ptr,
-            sensor_hw,
+        )
+        tokens, patch_h, patch_w = self.spatial_adapter(
+            pyramid, sensor_hw, self.patch_size
         )
         depth = self.dpt_head(tokens, patch_h, patch_w)
         depth = functional.interpolate(
@@ -91,22 +98,46 @@ def build_backbone(backbone_config, ssl_checkpoint, frozen=True):
         dropout=model.get("dropout", 0.0),
         stochastic_depth_max=model.get("stochastic_depth_max", 0.0),
     )
-    checkpoint = torch.load(ssl_checkpoint, map_location="cpu", weights_only=False)
-    state = checkpoint["model"]
-    weights = {
+
+    neck = SpatialPyramidNeck(model["embed_dim"])
+    checkpoint = torch.load(ssl_checkpoint, map_location="cpu", weights_only=True)
+    state = checkpoint.get("model")
+    if state is None and isinstance(checkpoint.get("student"), dict):
+        state = {
+            name.removeprefix("student_encoder."): value
+            for name, value in checkpoint["student"].items()
+            if name.startswith("student_encoder.")
+        }
+    if not isinstance(state, dict):
+        raise RuntimeError(
+            "SSL checkpoint must contain model or student_encoder weights"
+        )
+    backbone_weights = {
         name.removeprefix("backbone."): value
         for name, value in state.items()
         if name.startswith("backbone.")
     }
-    missing, unexpected = backbone.load_state_dict(weights, strict=False)
+    neck_weights = {
+        name.removeprefix("neck."): value
+        for name, value in state.items()
+        if name.startswith("neck.")
+    }
+    missing, unexpected = backbone.load_state_dict(backbone_weights, strict=False)
     if missing or unexpected:
         raise RuntimeError(
             f"SSL backbone checkpoint mismatch; missing={missing}, unexpected={unexpected}"
         )
+    missing, unexpected = neck.load_state_dict(neck_weights, strict=False)
+    if missing or unexpected:
+        raise RuntimeError(
+            f"SSL adapter checkpoint mismatch; missing={missing}, unexpected={unexpected}"
+        )
     if frozen:
         backbone.requires_grad_(False)
         backbone.eval()
-    return backbone
+        neck.requires_grad_(False)
+        neck.eval()
+    return backbone, neck
 
 
 def load_kitti_dpt_head(head, path):
