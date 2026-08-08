@@ -7,6 +7,7 @@ from .spatial_mae import (
     standardized_image_to_display,
 )
 from .tespec import build_dynamic_image_targets, dynamic_image_to_display
+from .distillation import mask_temporal_bins
 
 __all__ = [
     "mae_visualization",
@@ -15,4 +16,5 @@ __all__ = [
     "standardized_image_to_display",
     "build_dynamic_image_targets",
     "dynamic_image_to_display",
+    "mask_temporal_bins",
 ]

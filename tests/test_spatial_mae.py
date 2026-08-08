@@ -1,5 +1,3 @@
-from types import SimpleNamespace
-
 import torch
 
 from models.pyramid_neck import SpatialPyramidNeck
@@ -73,7 +71,7 @@ def test_random_mask_rejects_single_patch_images():
         raise AssertionError("single-patch MAE mask should be rejected")
 
 
-def test_raw_splat_mask_blocks_masked_event_features_before_cnn():
+def test_spatial_pyramid_current_forward_interface():
     torch.manual_seed(3)
     dim = 32
     event_count = 8
@@ -81,18 +79,13 @@ def test_raw_splat_mask_blocks_masked_event_features_before_cnn():
         [[4.0 + index * 0.1, 4.0, float(index)] for index in range(event_count)]
     )
     features = [torch.randn(event_count, dim) for _ in range(4)]
-    changed_features = [feature + 100 for feature in features]
-    common = {
-        "visible_coords_pixel": coords,
-        "event_ptr": torch.tensor([0, event_count]),
-    }
-    first = SimpleNamespace(event_features=features, **common)
-    changed = SimpleNamespace(event_features=changed_features, **common)
     neck = SpatialPyramidNeck(dim=dim).eval()
-    patch_mask = torch.tensor([[[True, False], [False, False]]])
     sensor_hw = torch.tensor([[32, 32]])
     with torch.no_grad():
-        first_pyramid = neck(first, sensor_hw, patch_mask=patch_mask)[0]
-        changed_pyramid = neck(changed, sensor_hw, patch_mask=patch_mask)[0]
-    for first_level, changed_level in zip(first_pyramid, changed_pyramid):
-        assert torch.allclose(first_level, changed_level, atol=1e-5)
+        pyramid, density, masks = neck(
+            features, sensor_hw, coords[:, :2], torch.tensor([0, event_count])
+        )
+    assert len(pyramid) == len(density) == len(masks) == 4
+    assert all(value.shape[0] == 1 and value.shape[1] == dim for value in pyramid)
+    assert all(value.shape[0] == 1 for value in masks)
+

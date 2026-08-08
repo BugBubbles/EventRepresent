@@ -6,11 +6,12 @@
 
 - [框架设计](doc/framework.md)
 - [自监督训练、损失与验证](doc/ssl.md)
-- [完整实现计划](plan.md)
+- [教师–学生自蒸馏](doc/distillation.md)
+- [蒸馏逐项实现细节](detail.md)
 
 ## 当前实现范围
 
-已实现 GEN1 `.dat` 内存映射读取、uint32 时间戳解绕、packed batch、参考/CUDA 算子、四阶段事件 Backbone、Global Latent Attention、真实受监督的 temporal pooling、两层未来体素 decoder、带 raw-splat 防泄露 mask 的空间特征金字塔、多尺度 deformable spatial MAE、TESPEC long-accumulated `DynamicImage`、BF16、单/多卡训练、TensorBoard、checkpoint 和描述器导出。
+已实现 GEN1 `.dat` 内存映射读取、uint32 时间戳解绕、packed batch、参考/CUDA 算子、四阶段事件 Backbone、Global Latent Attention、真实受监督的 temporal pooling、两层未来体素 decoder、带 raw-splat 防泄露 mask 的空间特征金字塔、多尺度 deformable spatial MAE、TESPEC long-accumulated `DynamicImage`，以及基于时间片删除、EMA 教师和多尺度潜变量监督的教师–学生自蒸馏预训练。
 
 模型结构位于 `models/`；随机 mask、DynamicImage 目标和可视化等训练策略位于 `strategies/`，两者不混放。
 
@@ -40,12 +41,25 @@ export EVENT_SSL_DISABLE_CUDA_EXT=1
 
 数据根目录在 `configs/dataset_gen1.yaml` 中设置。M/L 训练配置分别为 `configs/pretrain_m.yaml` 和 `configs/pretrain_l.yaml`，模型配置为对应的 `configs/backbone_*.yaml`。训练进度只使用 global step。
 
+教师–学生自蒸馏使用 `configs/distill_m.yaml`，与原有图像/体素重建预训练相互独立。
+
 ## 训练
+
+原始 DynamicImage/体素重建预训练：
 
 ```bash
 python train_pretrain.py --config configs/pretrain_m.yaml
 torchrun --standalone --nproc_per_node=4 train_pretrain.py --config configs/pretrain_m.yaml
 ```
+
+教师–学生自蒸馏 v3：
+
+```bash
+python train_distill.py --config configs/distill_m.yaml
+CUDA_VISIBLE_DEVICES=2,5,6,7 torchrun --standalone --nproc_per_node=4 train_distill.py --config configs/distill_m.yaml
+```
+
+v3 使用跨卡 Sinkhorn 均衡目标、投影方差/去相关约束和 prototype 分离损失，默认写入 `runs/distill_m_v3`。v2 的 optimizer/teacher 状态已经发生 prototype 崩塌，不应通过 `--resume` 延续；请从头启动 v3。
 
 新架构训练应从头开始。恢复同架构 checkpoint 或只加载权重：
 
@@ -75,4 +89,6 @@ tensorboard --logdir runs
 EVENT_SSL_DISABLE_CUDA_EXT=1 PYTHONPATH=. pytest -q tests
 EVENT_SSL_DISABLE_CUDA_EXT=1 PYTHONPATH=. torchrun --standalone --nproc_per_node=2 tests/ddp_bf16_smoke.py
 python export_descriptor.py --checkpoint runs/pretrain_m/last.ckpt --output exports/event_descriptor.pt
+EVENT_SSL_DISABLE_CUDA_EXT=1 PYTHONPATH=. pytest -q tests/test_distillation.py
+EVENT_SSL_DISABLE_CUDA_EXT=1 PYTHONPATH=. torchrun --standalone --nproc_per_node=2 tests/distill_ddp_bf16_smoke.py
 ```
