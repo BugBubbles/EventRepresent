@@ -1,14 +1,14 @@
 model:
-  embed_dim: 128
-  num_local_layers: 12
+  embed_dim: 256
+  num_local_layers: 8
   num_stages: 4
-  local_layers_per_stage: 3
+  local_layers_per_stage: 2
   num_heads: 8
   dropout: 0.1
   
 sampling:
-  d: 8
-  l: 8
+  d: 4
+  l: 4
   base_radius: [0.02, 0.04, 0.08, 0.12]
   delta_radius: [0.03, 0.06, 0.12, 0.20]
   support_radius: [0.06, 0.12, 0.24, 0.40]
@@ -16,6 +16,7 @@ sampling:
 latent:
   tokens: 64
   heads: 8
+
 pyramid:
   scales: [2, 4, 8, 16]
-  channels: 128
+  channels: 256

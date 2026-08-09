@@ -71,6 +71,8 @@ def validate_configuration(configuration, backbone_configuration):
         raise ValueError("anti-collapse regularizer weights must be non-negative")
     if training["warmup_steps"] >= training["total_steps"]:
         raise ValueError("warmup_steps must be smaller than total_steps")
+    if int(training.get("grad_accum_steps", 1)) < 1:
+        raise ValueError("training.grad_accum_steps must be a positive integer")
 
 
 def build_model(configuration, backbone_configuration):
@@ -380,7 +382,8 @@ def main():
         load_weights(arguments.weights, model, device)
     output_directory = Path(training["log_dir"])
     writer = SummaryWriter(output_directory) if global_rank == 0 else None
-    train_cycle = global_step // max(1, len(train_loader))
+    grad_accum_steps = int(training.get("grad_accum_steps", 1))
+    train_cycle = (global_step * grad_accum_steps) // max(1, len(train_loader))
     if isinstance(train_loader.sampler, torch.utils.data.DistributedSampler):
         train_loader.sampler.set_epoch(train_cycle)
     train_iterator, validation_iterator = iter(train_loader), iter(validation_loader)
@@ -395,22 +398,36 @@ def main():
         desc="Distillation steps",
     )
     while global_step < total_steps:
-        try:
-            batch = next(train_iterator)
-        except StopIteration:
-            train_cycle += 1
-            if isinstance(train_loader.sampler, torch.utils.data.DistributedSampler):
-                train_loader.sampler.set_epoch(train_cycle)
-            train_iterator = iter(train_loader)
-            batch = next(train_iterator)
-        batch = batch.to(device)
-        criterion.teacher_temperature = teacher_temperature(settings, global_step)
-        with training_autocast(device, training.get("precision", "fp32")):
-            loss, terms, output, _, _, _ = loss_for_batch(
-                model, batch, settings, criterion
-            )
         optimizer.zero_grad(set_to_none=True)
-        loss.backward()
+        accumulated_loss = None
+        accumulated_terms = {}
+        center_logits = []
+        for _ in range(grad_accum_steps):
+            try:
+                batch = next(train_iterator)
+            except StopIteration:
+                train_cycle += 1
+                if isinstance(train_loader.sampler, torch.utils.data.DistributedSampler):
+                    train_loader.sampler.set_epoch(train_cycle)
+                train_iterator = iter(train_loader)
+                batch = next(train_iterator)
+            batch = batch.to(device)
+            criterion.teacher_temperature = teacher_temperature(settings, global_step)
+            with training_autocast(device, training.get("precision", "fp32")):
+                micro_loss, terms, output, _, _, _ = loss_for_batch(
+                    model, batch, settings, criterion
+                )
+            (micro_loss / grad_accum_steps).backward()
+            accumulated_loss = (
+                micro_loss.detach().float()
+                if accumulated_loss is None
+                else accumulated_loss + micro_loss.detach().float()
+            )
+            for name, value in terms.items():
+                value = value.detach().float()
+                accumulated_terms[name] = accumulated_terms.get(name, value.new_zeros(())) + value
+            if criterion.teacher_target_mode == "centered_softmax":
+                center_logits.append(output["teacher_logits"].detach())
         torch.nn.utils.clip_grad_norm_(model.parameters(), training["grad_clip"])
         optimizer.step()
         scheduler.step()
@@ -420,18 +437,23 @@ def main():
         target.update_teacher(momentum)
         if criterion.teacher_target_mode == "centered_softmax":
             target.update_teacher_center(
-                output["teacher_logits"], settings["center_momentum"]
+                torch.cat(center_logits, dim=0), settings["center_momentum"]
             )
         progress.update(1)
+        mean_loss = accumulated_loss / grad_accum_steps
+        mean_terms = {
+            name: value / grad_accum_steps
+            for name, value in accumulated_terms.items()
+        }
         if global_step % training["log_every_steps"] == 0:
             # All ranks must enter the collectives. Only TensorBoard I/O is
             # rank-zero-only; otherwise rank zero deadlocks in all_reduce.
-            mean_loss = distributed_mean(loss)
-            mean_terms = {
-                name: distributed_mean(value) for name, value in terms.items()
+            logged_loss = distributed_mean(mean_loss)
+            logged_terms = {
+                name: distributed_mean(value) for name, value in mean_terms.items()
             }
             if writer:
-                writer.add_scalar("train/total_loss", mean_loss.item(), global_step)
+                writer.add_scalar("train/total_loss", logged_loss.item(), global_step)
                 writer.add_scalar("train/lr", scheduler.get_last_lr()[0], global_step)
                 writer.add_scalar("train/ema_momentum", momentum, global_step)
                 if criterion.teacher_target_mode == "centered_softmax":
@@ -449,7 +471,7 @@ def main():
                     ),
                     global_step,
                 )
-                for name, value in mean_terms.items():
+                for name, value in logged_terms.items():
                     if name != "total":
                         writer.add_scalar(f"train/{name}", value.item(), global_step)
         if global_step % training["validation_every_steps"] == 0:

@@ -14,7 +14,12 @@ from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 from data import MVSECDepthDataset, mvsec_depth_collate
 from losses import depth_metrics, multiscale_depth_loss
-from models import EventDepthModel, build_backbone, load_kitti_dpt_head
+from models import (
+    EventDepthModel,
+    ScratchFPNDepthModel,
+    build_backbone,
+    load_kitti_dpt_head,
+)
 
 
 def read_yaml(path):
@@ -150,19 +155,64 @@ def main():
     if int(depth_cfg["max_events"]) != int(depth_cfg["pretrained_max_events"]):
         raise ValueError("depth.max_events must equal depth.pretrained_max_events")
     backbone, neck = build_backbone(
-        backbone_cfg, cfg["pretrained_backbone"], depth_cfg["frozen_backbone"]
+        backbone_cfg,
+        cfg.get("pretrained_backbone"),
+        depth_cfg["frozen_backbone"],
+        pretrained_components=depth_cfg.get(
+            "pretrained_components", ("backbone", "neck")
+        ),
+        initialization_seed=depth_cfg.get("encoder_initialization_seed"),
     )
-    model = EventDepthModel(
-        backbone,
-        neck,
-        patch_size=depth_cfg.get("patch_size", 16),
-        min_depth=depth_cfg["min_depth"],
-        max_depth=depth_cfg["max_depth"],
-    ).to(device)
-    report = load_kitti_dpt_head(
-        model.dpt_head, args.dpt_pretrained or depth_cfg["dpt_pretrained"]
-    )
-    print("DPT initialization:", report)
+    architecture = depth_cfg.get("architecture", "dpt")
+    if architecture == "scratch_fpn":
+        if args.dpt_pretrained is not None or depth_cfg.get("dpt_pretrained"):
+            raise ValueError("scratch_fpn cannot load a DPT checkpoint")
+        model = ScratchFPNDepthModel(
+            backbone,
+            neck,
+            decoder_channels=depth_cfg.get("decoder_channels", 128),
+            decoder_initialization_seed=depth_cfg.get(
+                "decoder_initialization_seed"
+            ),
+            min_depth=depth_cfg["min_depth"],
+            max_depth=depth_cfg["max_depth"],
+        ).to(device)
+        report = {
+            "architecture": architecture,
+            "loaded": False,
+            "initialization_seed": depth_cfg.get("decoder_initialization_seed"),
+        }
+    elif architecture == "dpt":
+        model = EventDepthModel(
+            backbone,
+            neck,
+            patch_size=depth_cfg.get("patch_size", 16),
+            freeze_dpt=depth_cfg.get("freeze_dpt", False),
+            dpt_trainable_tail=depth_cfg.get("dpt_trainable_tail", 0),
+            adapter_hidden_channels=depth_cfg.get("adapter_hidden_channels", 256),
+            adapter_initialization_seed=depth_cfg.get(
+                "adapter_initialization_seed"
+            ),
+            dpt_initialization_seed=depth_cfg.get("dpt_initialization_seed"),
+            min_depth=depth_cfg["min_depth"],
+            max_depth=depth_cfg["max_depth"],
+        ).to(device)
+        dpt_checkpoint = (
+            args.dpt_pretrained
+            if args.dpt_pretrained is not None
+            else depth_cfg.get("dpt_pretrained")
+        )
+        report = (
+            load_kitti_dpt_head(model.dpt_head, dpt_checkpoint)
+            if dpt_checkpoint
+            else {
+                "loaded": False,
+                "initialization_seed": depth_cfg.get("dpt_initialization_seed"),
+            }
+        )
+    else:
+        raise ValueError(f"unknown depth.architecture: {architecture}")
+    print("depth head initialization:", report)
     train_set = MVSECDepthDataset(
         cfg["dataset"]["root"],
         cfg["dataset"]["train_sequences"],
@@ -201,6 +251,7 @@ def main():
     print(
         f"device={device}; train={len(train_set)} val={len(val_set)}; frozen={sum(p.numel() for p in model.parameters() if p.requires_grad==False)} trainable={sum(p.numel() for p in model.parameters() if p.requires_grad)}"
     )
+    best_rmse = float("inf")
     for epoch in range(1, int(training["epochs"]) + 1):
         model.train()
         for batches, batch in enumerate(tqdm(train_loader, desc=f"train {epoch}")):
@@ -254,6 +305,9 @@ def main():
         }
         torch.save(checkpoint, log_dir / f"epoch_{epoch:03d}.ckpt")
         torch.save(checkpoint, log_dir / "last.ckpt")
+        if metrics["rmse"] < best_rmse:
+            best_rmse = metrics["rmse"]
+            torch.save(checkpoint, log_dir / "best.ckpt")
         print(
             "epoch", epoch, {name: round(value, 5) for name, value in metrics.items()}
         )

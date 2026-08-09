@@ -1,6 +1,7 @@
 """Frozen SSL event backbone plus the supplied KITTI DPT depth decoder."""
 
 from __future__ import annotations
+from contextlib import contextmanager
 from pathlib import Path
 import numpy as np
 import torch
@@ -9,6 +10,17 @@ import torch.nn.functional as functional
 from .event_backbone import EventBackbone
 from .kitti_dpt import KittiDPTHead
 from .pyramid_neck import SpatialPyramidNeck
+
+
+@contextmanager
+def _seeded_cpu_initialization(seed):
+    """Isolate module initialization from all other model construction RNG."""
+    if seed is None:
+        yield
+        return
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(int(seed))
+        yield
 
 
 class DPTSpatialAdapter(nn.Module):
@@ -46,24 +58,43 @@ class EventDepthModel(nn.Module):
         backbone: EventBackbone,
         neck: SpatialPyramidNeck,
         patch_size=16,
+        freeze_dpt=False,
+        dpt_trainable_tail=0,
+        adapter_hidden_channels=256,
+        adapter_initialization_seed=None,
+        dpt_initialization_seed=None,
         min_depth=0.1,
         max_depth=80.0,
     ):
         super().__init__()
         self.backbone = backbone
         self.neck = neck
-        self.spatial_adapter = DPTSpatialAdapter(
-            in_channels=backbone.dim,
-            out_channels=1024,
-        )
-        self.dpt_head = KittiDPTHead()
+        with _seeded_cpu_initialization(adapter_initialization_seed):
+            self.spatial_adapter = DPTSpatialAdapter(
+                in_channels=backbone.dim,
+                out_channels=1024,
+                hidden_channels=int(adapter_hidden_channels),
+            )
+        with _seeded_cpu_initialization(dpt_initialization_seed):
+            self.dpt_head = KittiDPTHead()
         self.patch_size = int(patch_size)
+        self.freeze_dpt = bool(freeze_dpt)
+        self.dpt_trainable_tail = int(dpt_trainable_tail)
+        if self.freeze_dpt or self.dpt_trainable_tail:
+            if self.dpt_trainable_tail < 0 or self.dpt_trainable_tail > 5:
+                raise ValueError("dpt_trainable_tail must be in [0, 5]")
+            self.dpt_head.requires_grad_(False)
+            if self.dpt_trainable_tail:
+                for layer in list(self.dpt_head.conv_depth.head)[-self.dpt_trainable_tail:]:
+                    layer.requires_grad_(True)
         self.min_depth, self.max_depth = float(min_depth), float(max_depth)
 
     def train(self, mode=True):
         super().train(mode)
         self.backbone.eval()
         self.neck.eval()
+        if self.freeze_dpt:
+            self.dpt_head.eval()
         return self
 
     def forward(self, events, event_ptr, window_t0, window_t1, sensor_hw):
@@ -87,51 +118,89 @@ class EventDepthModel(nn.Module):
         return self.min_depth + functional.softplus(depth)
 
 
-def build_backbone(backbone_config, ssl_checkpoint, frozen=True):
+def build_backbone(
+    backbone_config,
+    ssl_checkpoint,
+    frozen=True,
+    pretrained_components=("backbone", "neck"),
+    initialization_seed=None,
+):
+    pretrained_components = set(pretrained_components or ())
+    invalid_components = pretrained_components - {"backbone", "neck"}
+    if invalid_components:
+        raise ValueError(
+            f"unsupported pretrained components: {sorted(invalid_components)}"
+        )
     model = backbone_config["model"]
-    backbone = EventBackbone(
-        dim=model["embed_dim"],
-        heads=model["num_heads"],
-        layers_per_stage=model["local_layers_per_stage"],
-        sampling=backbone_config.get("sampling", {}),
-        latent_tokens=backbone_config.get("latent", {}).get("tokens", 64),
-        dropout=model.get("dropout", 0.0),
-        stochastic_depth_max=model.get("stochastic_depth_max", 0.0),
-    )
-
-    neck = SpatialPyramidNeck(model["embed_dim"])
-    checkpoint = torch.load(ssl_checkpoint, map_location="cpu", weights_only=True)
-    state = checkpoint.get("model")
-    if state is None and isinstance(checkpoint.get("student"), dict):
-        state = {
-            name.removeprefix("student_encoder."): value
-            for name, value in checkpoint["student"].items()
-            if name.startswith("student_encoder.")
+    with _seeded_cpu_initialization(initialization_seed):
+        backbone = EventBackbone(
+            dim=model["embed_dim"],
+            heads=model["num_heads"],
+            layers_per_stage=model["local_layers_per_stage"],
+            sampling=backbone_config.get("sampling", {}),
+            latent_tokens=backbone_config.get("latent", {}).get("tokens", 64),
+            dropout=model.get("dropout", 0.0),
+            stochastic_depth_max=model.get("stochastic_depth_max", 0.0),
+        )
+        neck = SpatialPyramidNeck(model["embed_dim"])
+    if ssl_checkpoint is None:
+        if pretrained_components:
+            raise ValueError(
+                "pretrained_components must be empty when ssl_checkpoint is null"
+            )
+        state = None
+    else:
+        safe = [
+            np.core.multiarray.scalar,
+            np.core.multiarray._reconstruct,
+            np.ndarray,
+            np.dtype,
+        ]
+        if hasattr(np, "dtypes"):
+            safe.extend(
+                getattr(np.dtypes, name)
+                for name in dir(np.dtypes)
+                if name.endswith("DType")
+            )
+        with torch.serialization.safe_globals(safe):
+            checkpoint = torch.load(
+                ssl_checkpoint, map_location="cpu", weights_only=True
+            )
+        state = checkpoint.get("model")
+        if state is None and isinstance(checkpoint.get("student"), dict):
+            state = {
+                name.removeprefix("student_encoder."): value
+                for name, value in checkpoint["student"].items()
+                if name.startswith("student_encoder.")
+            }
+        if not isinstance(state, dict):
+            raise RuntimeError(
+                "SSL checkpoint must contain model or student_encoder weights"
+            )
+    if "backbone" in pretrained_components:
+        backbone_weights = {
+            name.removeprefix("backbone."): value
+            for name, value in state.items()
+            if name.startswith("backbone.")
         }
-    if not isinstance(state, dict):
-        raise RuntimeError(
-            "SSL checkpoint must contain model or student_encoder weights"
-        )
-    backbone_weights = {
-        name.removeprefix("backbone."): value
-        for name, value in state.items()
-        if name.startswith("backbone.")
-    }
-    neck_weights = {
-        name.removeprefix("neck."): value
-        for name, value in state.items()
-        if name.startswith("neck.")
-    }
-    missing, unexpected = backbone.load_state_dict(backbone_weights, strict=False)
-    if missing or unexpected:
-        raise RuntimeError(
-            f"SSL backbone checkpoint mismatch; missing={missing}, unexpected={unexpected}"
-        )
-    missing, unexpected = neck.load_state_dict(neck_weights, strict=False)
-    if missing or unexpected:
-        raise RuntimeError(
-            f"SSL adapter checkpoint mismatch; missing={missing}, unexpected={unexpected}"
-        )
+        missing, unexpected = backbone.load_state_dict(backbone_weights, strict=False)
+        if missing or unexpected:
+            raise RuntimeError(
+                "SSL backbone checkpoint mismatch; "
+                f"missing={missing}, unexpected={unexpected}"
+            )
+    if "neck" in pretrained_components:
+        neck_weights = {
+            name.removeprefix("neck."): value
+            for name, value in state.items()
+            if name.startswith("neck.")
+        }
+        missing, unexpected = neck.load_state_dict(neck_weights, strict=False)
+        if missing or unexpected:
+            raise RuntimeError(
+                "SSL neck checkpoint mismatch; "
+                f"missing={missing}, unexpected={unexpected}"
+            )
     if frozen:
         backbone.requires_grad_(False)
         backbone.eval()
