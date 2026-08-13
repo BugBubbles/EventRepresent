@@ -85,8 +85,18 @@ class EventDepthModel(nn.Module):
                 raise ValueError("dpt_trainable_tail must be in [0, 5]")
             self.dpt_head.requires_grad_(False)
             if self.dpt_trainable_tail:
-                for layer in list(self.dpt_head.conv_depth.head)[-self.dpt_trainable_tail:]:
-                    layer.requires_grad_(True)
+                # Five parameterized stages ordered from coarse to output. Do
+                # not slice conv_depth.head directly: its ReLUs have no
+                # parameters and made different tail values equivalent.
+                tail_stages = (
+                    self.dpt_head.fusion_blocks[-1],
+                    self.dpt_head.project,
+                    self.dpt_head.conv_depth.head[0],
+                    self.dpt_head.conv_depth.head[2],
+                    self.dpt_head.conv_depth.head[4],
+                )
+                for stage in tail_stages[-self.dpt_trainable_tail:]:
+                    stage.requires_grad_(True)
         self.min_depth, self.max_depth = float(min_depth), float(max_depth)
 
     def train(self, mode=True):
@@ -195,11 +205,30 @@ def build_backbone(
             for name, value in state.items()
             if name.startswith("neck.")
         }
+        legacy_neck = any(name.startswith("stem.0.a.") for name in neck_weights)
+        if legacy_neck:
+            # The historical neck used the same stem tensors under ``a`` and
+            # contained a motion branch that was later removed.  RMSNorm is a
+            # new identity-initialized output stage, so it has no legacy tensor.
+            neck_weights = {
+                name.replace(".a.", ".residual."): value
+                for name, value in neck_weights.items()
+                if not name.startswith("motion.")
+            }
         missing, unexpected = neck.load_state_dict(neck_weights, strict=False)
-        if missing or unexpected:
+        allowed_missing = (
+            {f"output_norm.{index}.scale" for index in range(len(neck.output_norm))}
+            if legacy_neck else set()
+        )
+        if set(missing) != allowed_missing or unexpected:
             raise RuntimeError(
                 "SSL neck checkpoint mismatch; "
                 f"missing={missing}, unexpected={unexpected}"
+            )
+        if legacy_neck:
+            print(
+                "migrated legacy SSL neck: stem.a -> stem.residual; "
+                "discarded removed motion branch; initialized output RMSNorm to identity"
             )
     if frozen:
         backbone.requires_grad_(False)

@@ -69,6 +69,70 @@ def build_dynamic_image_targets(
     return torch.stack(images)
 
 
+
+def build_dynamic_image_sequence_targets(
+    events,
+    event_ptr,
+    sensor_shapes,
+    window_start_times,
+    window_end_times,
+    *,
+    frames=10,
+    time_step=0.005,
+    timestamp_scale=1.0e-6,
+    cutoff_frequency=5.0,
+    events_per_frame=1500.0,
+    max_abs_value=10.0,
+):
+    """Build TESPEC recurrent DynamicImage snapshots over a visible interval."""
+    if frames <= 0:
+        raise ValueError("frames must be positive")
+    bin_width = time_step / timestamp_scale
+    sequences = []
+    for batch_index in range(event_ptr.numel() - 1):
+        start, end = int(event_ptr[batch_index]), int(event_ptr[batch_index + 1])
+        sample = events[start:end]
+        if not len(sample):
+            raise ValueError("DynamicImage sequence requires at least one event")
+        height, width = map(int, sensor_shapes[batch_index])
+        state = events.new_zeros(height * width, dtype=torch.float32)
+        boundaries = torch.linspace(
+            float(window_start_times[batch_index]),
+            float(window_end_times[batch_index]),
+            frames + 1,
+            device=events.device,
+            dtype=torch.float32,
+        )[1:]
+        bin_indices = torch.floor((sample[:, 2] - sample[0, 2]) / bin_width).long()
+        _, counts = torch.unique_consecutive(bin_indices, return_counts=True)
+        offset, next_frame, snapshots = 0, 0, []
+        for count in counts.tolist():
+            in_bin = sample[offset : offset + count]
+            offset += count
+            while next_frame < frames and boundaries[next_frame] < in_bin[0, 2]:
+                snapshots.append(state.view(height, width).clone())
+                next_frame += 1
+            signed = state.new_zeros(height * width)
+            signed.index_add_(
+                0,
+                in_bin[:, 1].long() * width + in_bin[:, 0].long(),
+                in_bin[:, 3].float(),
+            )
+            beta = torch.exp(
+                -cutoff_frequency
+                * (signed.abs().sum() / events_per_frame)
+                * time_step
+            )
+            state = (beta * state + signed).clamp(-max_abs_value, max_abs_value)
+            while next_frame < frames and boundaries[next_frame] <= in_bin[-1, 2]:
+                snapshots.append(state.view(height, width).clone())
+                next_frame += 1
+        while next_frame < frames:
+            snapshots.append(state.view(height, width).clone())
+            next_frame += 1
+        sequences.append(torch.stack(snapshots))
+    return torch.stack(sequences)
+
 def dynamic_image_to_display(images, low_percentile=0.01, high_percentile=0.99):
     """Percentile-normalize raw DynamicImage states for visualization only."""
     if not 0 <= low_percentile < high_percentile <= 1:

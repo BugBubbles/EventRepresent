@@ -199,8 +199,6 @@ def test_ssl_grid_shape_follows_configuration():
         voxel_size=8,
         future_bins=4,
         patch_size=8,
-        spatial_decoder_layers=1,
-        spatial_sampling_points=4,
     )
     output = model(
         events,

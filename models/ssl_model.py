@@ -2,7 +2,7 @@ import torch
 from torch import nn
 from .event_backbone import EventBackbone
 from .pyramid_neck import SpatialPyramidNeck
-from .spatial_mae import SpatialMAEDecoder
+from .multiscale_reconstruction import MultiScaleDynamicImageDecoder
 from .temporal_ssl import TemporalSSLDecoder
 from ops.profiling import PerformanceProfile
 
@@ -29,10 +29,9 @@ class EventSSLModel(nn.Module):
         voxel_size=16,
         future_bins=8,
         patch_size=16,
-        spatial_decoder_layers=4,
-        spatial_sampling_points=4,
         temporal_decoder_layers=2,
         stochastic_depth_max=0.0,
+        reconstruction_frames=10,
     ):
         super().__init__()
         self.backbone = backbone or EventBackbone(
@@ -51,13 +50,8 @@ class EventSSLModel(nn.Module):
             layers=temporal_decoder_layers,
             dropout=dropout,
         )
-        self.spatial_decoder = SpatialMAEDecoder(
-            embed_dim,
-            num_heads,
-            patch_size=patch_size,
-            layers=spatial_decoder_layers,
-            points=spatial_sampling_points,
-            dropout=dropout,
+        self.spatial_decoder = MultiScaleDynamicImageDecoder(
+            embed_dim, reconstruction_frames
         )
         self.voxel_size = voxel_size
         self.future_bins = future_bins
@@ -88,9 +82,8 @@ class EventSSLModel(nn.Module):
                     out.event_ptr,
                 )
             with profiler.scope("spatial_mae/total", events.device):
-                image_predictions, image_mask = self.spatial_decoder(
-                    pyramid, pyramid_masks, patch_mask
-                )
+                image_predictions = self.spatial_decoder(pyramid)
+                image_mask = patch_mask
         else:
             pyramid, pyramid_masks = [], []
             density = []

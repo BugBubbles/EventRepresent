@@ -4,6 +4,49 @@
 
 文中“伪标签”特指由同一事件窗口中的事件直接聚合得到的训练目标，不是人工标注，也不是另一个教师网络输出的标签。
 
+
+## 0. 当前多帧、多尺度掩码重建（本节优先于旧单帧说明）
+
+当前空间自监督已由单帧 patch MAE 更新为 TESPEC 风格的多帧 DynamicImage 重建。模型先对未遮挡的 E_visible 按 TESPEC long-accumulated 递推生成 10 个时间快照；同一样本的 10 帧共享同一空间 patch mask。随后按照事件 (x,y) 所在 patch 真正删除 masked events 并重建 event_ptr，因此 backbone、global latent 和 pyramid 都无法看到被遮挡区域的事件。空间目标只来自 E_visible，未来事件仍只用于 temporal voxel loss。
+
+P2、P4、P8、P16 分别通过独立的浅层卷积 head 输出 [B,10,H_s,W_s]。所有尺度采用相同的 DynamicImage 目标和 masked L1 形式，但尺度权重和像素/梯度组成不同：
+
+```text
+P2 : weight 1.00, pixel 1.0, gradient 0.75
+P4 : weight 0.75, pixel 1.0, gradient 0.50
+P8 : weight 0.50, pixel 1.0, gradient 0.25
+P16: weight 0.25, pixel 1.0, gradient 0.00
+```
+
+目标先除以 max_abs_value，再用 area aggregation 对齐各层空间尺寸。mask 使用 nearest 映射，避免生成软 mask。每层仅在 masked pixels 计算像素 L1；梯度 L1 仅计算水平或垂直相邻点均被 mask 的位置。总空间损失是四层损失的加权和，不再执行逐 patch 标准化，也不再使用单个跨尺度 deformable MAE decoder。
+
+验证额外记录每层 pixel/gradient L1、edge cosine、特征 RMS、空间标准差、有效秩，以及特征梯度与最终 DynamicImage 边缘强度的相关性。TensorBoard 图像为 val/dynamic_sequence_prediction、val/dynamic_sequence_target 和 val/spatial_mask。阶段一配置 configs/pretrain_m_mask_stage1.yaml 只启用像素 L1；阶段二配置 configs/pretrain_m_mask_stage2.yaml 加入上述分层梯度项，是推荐的正式训练配置。
+
+
+### 0.1 稀疏目标修正：非零重建与占用分类
+
+由于细尺度 DynamicImage 的 masked target 大部分为零，当前损失不再对所有 masked pixels 平权回归。每层 decoder 使用共享卷积 trunk 和两个独立输出头：values 预测多帧 DynamicImage 数值，occupancy_logits 预测每个尺度、每一帧位置是否非零。
+
+数值 L1 只在 mask=True 且 abs(target)>nonzero_threshold 的位置计算。水平和垂直梯度 L1 只在相邻位置均属于 mask、并且对应 target gradient 绝对值大于 nonzero_threshold 的位置计算。因此零像素和零梯度不会再把 value head 推向全零解。
+
+所有 masked positions（包括零和非零）都计算 class-balanced focal BCE。正类为非零 DynamicImage 位置，负类为零位置；alpha 根据当前尺度 masked target 的正类比例动态平衡，focal gamma 默认 2.0。验证日志记录 target/predicted nonzero rate、precision、recall 和 focal loss。
+
+空间 raw loss 先累积 P2/P4/P8/P16 的非零 pixel L1、非零 gradient L1 和 focal occupancy。随后使用 detached 幅度系数：
+
+```text
+balance = clamp(
+    temporal_loss * spatial_to_time_ratio / spatial_raw.detach(),
+    spatial_balance_min,
+    spatial_balance_max,
+)
+spatial_balanced = balance * spatial_raw
+total = temporal_loss + spatial_balanced
+```
+
+默认 spatial_to_time_ratio=1.0、balance 范围 [0.1,100]，因此空间项与时间项在 loss 数值幅度上相当，同时 balance 本身不参与反向传播。对应 TensorBoard 项为 spatial_raw、spatial_balance_weight、spatial_balanced 和 spatial_to_time_ratio_actual。
+
+这一改动增加了 occupancy heads，不能用旧单头 checkpoint 原地恢复 optimizer；应从新日志目录重新训练。推荐配置仍为 configs/pretrain_m_mask_stage2.yaml，默认输出改为 runs/pretrain_m_mask_stage2_nonzero。
+
 ## 1. 总体流程
 
 每个数据样本首先提供一个按时间排序的完整事件窗口：

@@ -8,7 +8,7 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 from losses import SelfSupervisedCriterion, build_future_voxel_targets
 from models import EventSSLModel
-from strategies import build_dynamic_image_targets, random_patch_mask
+from strategies import build_dynamic_image_sequence_targets, filter_events_by_spatial_mask, random_patch_mask
 from train_pretrain import checkpoint, training_autocast
 
 local_rank = int(os.environ["LOCAL_RANK"])
@@ -19,7 +19,7 @@ dist.init_process_group("nccl")
 random.seed(100 + rank)
 np.random.seed(100 + rank)
 torch.manual_seed(100 + rank)
-model = EventSSLModel(embed_dim=32, num_heads=4, layers_per_stage=1, latent_tokens=8, voxel_size=8, future_bins=4, patch_size=8, spatial_decoder_layers=1, spatial_sampling_points=4, temporal_decoder_layers=2, dropout=0.0).to(device)
+model = EventSSLModel(embed_dim=32, num_heads=4, layers_per_stage=1, latent_tokens=8, voxel_size=8, future_bins=4, patch_size=8, temporal_decoder_layers=2, dropout=0.0).to(device)
 model = DDP(model, device_ids=[local_rank])
 criterion = SelfSupervisedCriterion()
 optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4, weight_decay=0.05)
@@ -30,10 +30,29 @@ for step in range(2):
     visible_count = 200
     shape = torch.tensor([[32, 32]], device=device)
     with training_autocast(device, "bf16"):
-        output = model(full[:visible_count], torch.tensor([0, visible_count], device=device), torch.tensor([0.0], device=device), torch.tensor([50000.0], device=device), shape, patch_mask=random_patch_mask(1, 32, 32, 8, 0.5, device))
+        visible = full[:visible_count]
+        visible_ptr = torch.tensor([0, visible_count], device=device)
+        spatial_mask = random_patch_mask(1, 32, 32, 8, 0.35, device)
+        masked_visible, masked_ptr, _ = filter_events_by_spatial_mask(
+            visible, visible_ptr, spatial_mask, 8
+        )
+        output = model(masked_visible, masked_ptr, torch.tensor([0.0], device=device), torch.tensor([full[visible_count-1, 2]], device=device), shape, patch_mask=spatial_mask)
         future_targets = build_future_voxel_targets(full[visible_count:], torch.tensor([0, count-visible_count], device=device), torch.tensor([full[visible_count-1, 2]], device=device), torch.tensor([50000.0], device=device), shape, voxel_size=8, time_bins=4)
-        image_target = build_dynamic_image_targets(full, torch.tensor([0, count], device=device), shape)
-        loss, _ = criterion(output["voxel_predictions"], future_targets, output["image_predictions"], image_target, output["image_mask"], patch_size=8)
+        image_target = build_dynamic_image_sequence_targets(
+            visible, visible_ptr, shape, torch.tensor([0.0], device=device),
+            torch.tensor([full[visible_count-1, 2]], device=device), frames=10,
+        )
+        loss, _ = criterion(
+            output["voxel_predictions"], future_targets,
+            output["image_predictions"], image_target, output["image_mask"],
+            patch_size=8,
+            spatial_level_settings=[
+                {"weight": 1.0, "pixel_weight": 1.0, "gradient_weight": 0.75, "focal_weight": 1.0},
+                {"weight": 0.75, "pixel_weight": 1.0, "gradient_weight": 0.5, "focal_weight": 1.0},
+                {"weight": 0.5, "pixel_weight": 1.0, "gradient_weight": 0.25, "focal_weight": 1.0},
+                {"weight": 0.25, "pixel_weight": 1.0, "gradient_weight": 0.0, "focal_weight": 1.0},
+            ],
+        )
         loss = loss + 1e-4 * (output["backbone"].regularizers["offset_mag"] + output["backbone"].regularizers["kernel_repulsion"])
     optimizer.zero_grad(set_to_none=True)
     loss.backward()

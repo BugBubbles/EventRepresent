@@ -8,6 +8,37 @@ import torch
 import torch.nn.functional as functional
 
 
+
+def filter_events_by_spatial_mask(events, event_ptr, patch_mask, patch_size):
+    """Remove events inside masked image patches and rebuild packed pointers."""
+    if patch_mask.ndim != 3 or patch_mask.dtype != torch.bool:
+        raise ValueError("patch_mask must be a [B,Hg,Wg] boolean tensor")
+    kept_samples, new_ptr, removed = [], [0], []
+    for batch_index in range(event_ptr.numel() - 1):
+        start, end = int(event_ptr[batch_index]), int(event_ptr[batch_index + 1])
+        sample = events[start:end]
+        rows = (sample[:, 1].long() // patch_size).clamp_max(patch_mask.shape[1] - 1)
+        columns = (sample[:, 0].long() // patch_size).clamp_max(patch_mask.shape[2] - 1)
+        event_is_masked = patch_mask[batch_index, rows, columns]
+        kept = sample[~event_is_masked]
+        if not len(kept):
+            raise ValueError("spatial mask removed every event from a sample")
+        kept_samples.append(kept)
+        removed.append(event_is_masked.sum())
+        new_ptr.append(new_ptr[-1] + len(kept))
+    return (
+        torch.cat(kept_samples),
+        torch.tensor(new_ptr, device=event_ptr.device, dtype=event_ptr.dtype),
+        torch.stack(removed),
+    )
+
+
+def mask_at_resolution(patch_mask, output_size):
+    """Map one physical patch mask to an output resolution without interpolation."""
+    return functional.interpolate(
+        patch_mask[:, None].float(), size=output_size, mode="nearest"
+    )[:, 0].bool()
+
 def random_patch_mask(
     batch_size, height, width, patch_size, ratio, device, generator=None
 ):

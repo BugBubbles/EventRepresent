@@ -4,6 +4,16 @@
 
 预训练主入口为 `train_pretrain.py`，网络封装为 `models/ssl_model.py` 中的 `EventSSLModel`。代码中的 `EventBackbone` 只编码 visible 事件；完整窗口事件只在伪标签构造时使用。模型不是把稀疏事件简单转换成一张普通灰度图，而是先保持事件级 token，再通过可学习几何采样和 forward splat 产生二维特征金字塔。
 
+
+## 0. 空间重建接口更新
+
+当前训练入口会在 backbone 前根据一个序列内固定的 patch mask 真实删除 E_visible 中的事件，并重建 packed pointer。未删除的原始 E_visible 只用于生成 10 帧 TESPEC DynamicImage 监督。neck 仍保持 forward(event_features, hw, coordinates, event_ptr) 接口不变；P2/P4/P8/P16 输出分别进入独立的 MultiScaleDynamicImageDecoder 卷积 head，而不再进入旧的 SpatialMAEDecoder。各 head 直接在自身分辨率接受 masked pixel 和 masked gradient 监督，因此每层都有独立梯度路径。详细损失和监控见 doc/ssl.md 第 0 节。
+
+
+### 0.1 多尺度双头输出
+
+MultiScaleDynamicImageDecoder 的每层由一个 3x3 Conv+GELU trunk、一个 values 1x1 Conv 和一个 occupancy_logits 1x1 Conv 构成，两个 head 均输出 reconstruction_frames 个通道。values 只接受 masked nonzero pixel/gradient 回归梯度；occupancy_logits 在全部 masked positions 接受 zero/nonzero focal 分类梯度。空间 raw loss 经 detached 动态系数调整到与 temporal loss 相同幅度。旧单 value-head checkpoint 与该 decoder 结构不兼容，训练需要使用新的日志目录重新开始。
+
 ## 1. 总体数据流
 
 ```text

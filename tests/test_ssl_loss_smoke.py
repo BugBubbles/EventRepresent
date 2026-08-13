@@ -1,7 +1,7 @@
 import torch
 from losses import SelfSupervisedCriterion, build_future_voxel_targets
 from models import EventSSLModel
-from strategies import build_dynamic_image_targets, random_patch_mask
+from strategies import build_dynamic_image_sequence_targets, random_patch_mask
 
 
 def test_self_supervised_loss_backward():
@@ -30,8 +30,6 @@ def test_self_supervised_loss_backward():
         num_heads=4,
         layers_per_stage=1,
         latent_tokens=8,
-        spatial_decoder_layers=1,
-        spatial_sampling_points=4,
     ).to(device)
     criterion = SelfSupervisedCriterion()
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
@@ -51,10 +49,13 @@ def test_self_supervised_loss_backward():
         end_time,
         sensor_shapes,
     )
-    dynamic_image = build_dynamic_image_targets(
-        full_events,
-        torch.tensor([0, total_events], device=device),
+    dynamic_image = build_dynamic_image_sequence_targets(
+        visible_events,
+        visible_ptr,
         sensor_shapes,
+        start_time,
+        torch.tensor([visible_events[-1, 2]], device=device),
+        frames=10,
         timestamp_scale=1.0,
     )
     loss, terms = criterion(
@@ -64,6 +65,12 @@ def test_self_supervised_loss_backward():
         dynamic_image,
         output["image_mask"],
         patch_size=16,
+        spatial_level_settings=[
+            {"weight": 1.0, "pixel_weight": 1.0, "gradient_weight": 0.75, "focal_weight": 1.0},
+            {"weight": 0.75, "pixel_weight": 1.0, "gradient_weight": 0.5, "focal_weight": 1.0},
+            {"weight": 0.5, "pixel_weight": 1.0, "gradient_weight": 0.25, "focal_weight": 1.0},
+            {"weight": 0.25, "pixel_weight": 1.0, "gradient_weight": 0.0, "focal_weight": 1.0},
+        ],
     )
     optimizer.zero_grad()
     loss.backward()
@@ -77,3 +84,6 @@ def test_self_supervised_loss_backward():
     optimizer.step()
     assert torch.isfinite(loss)
     assert all(torch.isfinite(value) for value in terms.values())
+    assert torch.allclose(
+        terms["spatial_to_time_ratio_actual"], torch.ones_like(loss), atol=1e-4
+    )

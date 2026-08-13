@@ -44,7 +44,7 @@ class SpatialPyramidNeck(nn.Module):
         self.proj = nn.ModuleList([nn.Linear(dim, dim) for _ in scales])
         self.empty = nn.Parameter(torch.zeros(len(scales), dim))
         self.scale = nn.Parameter(torch.randn(len(scales), dim) * 0.02)
-        self.mask_embedding = nn.Parameter(torch.zeros(len(scales), dim))
+        self.register_buffer("mask_embedding", torch.zeros(len(scales), dim), persistent=True)
         self.density = nn.ModuleList([nn.Conv2d(dim + 1, dim, 1) for _ in scales])
         self.stem = nn.ModuleList([BasicStem(dim) for _ in scales])
         self.fuse = nn.ModuleList([nn.Conv2d(dim, dim, 3, 1, 1) for _ in scales[:-1]])

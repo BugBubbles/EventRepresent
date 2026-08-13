@@ -16,11 +16,11 @@ from data import GEN1EventDataset, packed_collate
 from losses import SelfSupervisedCriterion, build_future_voxel_targets
 from models import EventSSLModel
 from strategies import (
-    build_dynamic_image_targets,
+    build_dynamic_image_sequence_targets,
     dynamic_image_to_display,
-    mae_visualization,
+    filter_events_by_spatial_mask,
+    mask_at_resolution,
     random_patch_mask,
-    standardized_image_to_display,
 )
 
 
@@ -32,8 +32,13 @@ def validate_configuration(configuration, backbone_config):
     layers_per_stage = model["local_layers_per_stage"]
     if stages != 4:
         raise ValueError("the current Backbone and pyramid require exactly four stages")
-    if model.get("num_local_layers", stages * layers_per_stage) != stages * layers_per_stage:
-        raise ValueError("num_local_layers must equal num_stages * local_layers_per_stage")
+    if (
+        model.get("num_local_layers", stages * layers_per_stage)
+        != stages * layers_per_stage
+    ):
+        raise ValueError(
+            "num_local_layers must equal num_stages * local_layers_per_stage"
+        )
     if model["embed_dim"] % model["num_heads"]:
         raise ValueError("embed_dim must be divisible by num_heads")
     if model["embed_dim"] % 32:
@@ -50,6 +55,23 @@ def validate_configuration(configuration, backbone_config):
         raise ValueError("mask_ratio must be strictly between zero and one")
     if ssl["patch_size"] <= 0 or ssl["future_bins"] <= 0 or ssl["voxel_px"] <= 0:
         raise ValueError("patch_size, future_bins, and voxel_px must be positive")
+    if ssl.get("reconstruction_frames", 0) <= 0:
+        raise ValueError("reconstruction_frames must be positive")
+    levels = ssl.get("spatial_levels", [])
+    if len(levels) != 4:
+        raise ValueError("ssl.spatial_levels must contain P2, P4, P8 and P16")
+    for level in levels:
+        for name in ("weight", "pixel_weight", "gradient_weight", "focal_weight"):
+            if level.get(name, -1) < 0:
+                raise ValueError(f"spatial level {name} must be non-negative")
+    if ssl.get("nonzero_threshold", 0) < 0 or ssl.get("focal_gamma", -1) < 0:
+        raise ValueError("nonzero_threshold and focal_gamma must be non-negative")
+    if ssl.get("spatial_to_time_ratio", 0) <= 0:
+        raise ValueError("spatial_to_time_ratio must be positive")
+    balance_min = ssl.get("spatial_balance_min", 0.1)
+    balance_max = ssl.get("spatial_balance_max", 100.0)
+    if not 0 < balance_min <= balance_max:
+        raise ValueError("invalid spatial balance bounds")
     dynamic = ssl["dynamic_image"]
     if dynamic.get("mode") != "long_accumulated":
         raise ValueError("only TESPEC long_accumulated DynamicImage is supported")
@@ -141,27 +163,35 @@ def split_visible_future(
             )
         sample_events = batch.events[start:end]
         if randomize:
-            future_ratio = 0.10 + torch.rand(
-                (), device=batch.events.device
-            ) * (maximum_ratio - 0.10)
+            future_ratio = 0.10 + torch.rand((), device=batch.events.device) * (
+                maximum_ratio - 0.10
+            )
         else:
             future_ratio = batch.events.new_tensor((0.10 + maximum_ratio) * 0.5)
         proposed_cut = batch.window_t1[sample_index] - future_ratio * (
             batch.window_t1[sample_index] - batch.window_t0[sample_index]
         )
         visible_count = int(
-            torch.searchsorted(sample_events[:, 2].contiguous(), proposed_cut, right=True)
+            torch.searchsorted(
+                sample_events[:, 2].contiguous(), proposed_cut, right=True
+            )
         )
         visible_count = min(max(visible_count, 4096), event_count - 512)
         visible_events = sample_events[:visible_count]
         if visible_drop:
             drop_probability, maximum_drop_ratio = visible_drop
             if torch.rand((), device=batch.events.device) < drop_probability:
-                drop_ratio = torch.rand((), device=batch.events.device) * maximum_drop_ratio
+                drop_ratio = (
+                    torch.rand((), device=batch.events.device) * maximum_drop_ratio
+                )
                 keep_count = max(4096, int(visible_count * (1 - drop_ratio.item())))
-                selected = torch.randperm(
-                    visible_count, device=batch.events.device
-                )[:keep_count].sort().values
+                selected = (
+                    torch.randperm(visible_count, device=batch.events.device)[
+                        :keep_count
+                    ]
+                    .sort()
+                    .values
+                )
                 visible_events = visible_events[selected]
         visible.append(visible_events)
         future.append(sample_events[visible_count:])
@@ -196,18 +226,34 @@ def spatial_mask_for_batch(batch, ssl_config, seed=None):
     )
 
 
-def dynamic_image_for_batch(batch, ssl_config):
+def dynamic_image_sequence_for_visible(
+    visible, visible_ptr, batch, cut_times, ssl_config
+):
     settings = ssl_config.get("dynamic_image", {})
-    return build_dynamic_image_targets(
-        batch.events,
-        batch.event_ptr,
+    return build_dynamic_image_sequence_targets(
+        visible,
+        visible_ptr,
         batch.sensor_hw,
+        batch.window_t0,
+        cut_times,
+        frames=ssl_config.get("reconstruction_frames", 10),
         time_step=settings.get("time_step", 0.005),
         timestamp_scale=settings.get("timestamp_scale", 1.0e-6),
         cutoff_frequency=settings.get("cutoff_frequency", 5.0),
         events_per_frame=settings.get("events_per_frame", 1500.0),
         max_abs_value=settings.get("max_abs_value", 10.0),
     )
+
+
+def prepare_spatial_masked_visible(visible, visible_ptr, batch, ssl_config, seed=None):
+    patch_mask = spatial_mask_for_batch(batch, ssl_config, seed=seed)
+    masked_visible, masked_ptr, removed = filter_events_by_spatial_mask(
+        visible,
+        visible_ptr,
+        patch_mask,
+        ssl_config.get("patch_size", 16),
+    )
+    return masked_visible, masked_ptr, patch_mask, removed
 
 
 def loss_for_batch(
@@ -217,6 +263,7 @@ def loss_for_batch(
     future_ptr,
     cut_times,
     criterion,
+    image_targets,
     ssl_config=None,
     training_step=0,
 ):
@@ -230,16 +277,7 @@ def loss_for_batch(
         voxel_size=ssl_config.get("voxel_px", 16),
         time_bins=ssl_config.get("future_bins", 8),
     )
-    image_targets = dynamic_image_for_batch(batch, ssl_config)
-    ramp_start = ssl_config.get("image_weight_ramp_start", 20000)
-    ramp_end = ssl_config.get("image_weight_ramp_end", 66667)
-    initial_image_weight = ssl_config.get("image_weight_initial", 0.5)
     time_weight = ssl_config.get("time_weight", 1.0)
-    ramp_progress = min(
-        1.0,
-        max(0.0, (training_step - ramp_start) / max(1, ramp_end - ramp_start)),
-    )
-    image_weight = initial_image_weight + (1.0 - initial_image_weight) * ramp_progress
     loss, terms = criterion(
         output["voxel_predictions"],
         voxel_targets,
@@ -247,8 +285,14 @@ def loss_for_batch(
         image_targets,
         output["image_mask"],
         patch_size=ssl_config.get("patch_size", 16),
-        image_weight=image_weight,
-        time_weight=time_weight
+        time_weight=time_weight,
+        spatial_level_settings=ssl_config["spatial_levels"],
+        max_abs_value=ssl_config["dynamic_image"].get("max_abs_value", 10.0),
+        nonzero_threshold=ssl_config.get("nonzero_threshold", 1.0e-6),
+        focal_gamma=ssl_config.get("focal_gamma", 2.0),
+        spatial_to_time_ratio=ssl_config.get("spatial_to_time_ratio", 1.0),
+        spatial_balance_min=ssl_config.get("spatial_balance_min", 0.1),
+        spatial_balance_max=ssl_config.get("spatial_balance_max", 100.0),
     )
     regularizers = output["backbone"].regularizers
     regularizer_weight = (
@@ -259,10 +303,6 @@ def loss_for_batch(
     loss = loss + regularizer_weight * (
         regularizers["offset_mag"] + regularizers["kernel_repulsion"]
     )
-    all_counts = torch.cat([target["counts"] for target in voxel_targets])
-    predicted_counts = torch.nn.functional.softplus(
-        output["voxel_predictions"][..., 2:4].float()
-    )
     duration = (batch.window_t1 - batch.window_t0).clamp_min(1)
     future_ratio = ((batch.window_t1 - cut_times) / duration).mean()
     terms.update(
@@ -271,20 +311,57 @@ def loss_for_batch(
         kernel_repulsion=regularizers["kernel_repulsion"].detach(),
         regularizer_weight=loss.new_tensor(regularizer_weight),
         empty_sample_ratio=regularizers["empty_sample_ratio"].detach(),
-        image_weight=loss.new_tensor(image_weight),
         future_ratio=future_ratio.detach(),
         visible_events=output["backbone"].event_ptr[-1].to(loss.dtype)
         / len(batch.window_t0),
         future_events=future_ptr[-1].to(loss.dtype) / len(batch.window_t0),
-        nonempty_voxel_ratio=(all_counts > 0).float().mean(),
-        mean_true_count=all_counts.float().mean(),
-        mean_pred_count=predicted_counts.mean(),
     )
-    for level, density in enumerate(output["density"]):
-        terms[f"splat_occupied_ratio_l{level + 1}"] = (
-            density > 0
-        ).float().mean()
     return loss, terms
+
+
+@torch.no_grad()
+def geometric_feature_metrics(pyramid, target_sequence):
+    """Measure spatial diversity and alignment with target geometry per level."""
+    metrics = {}
+    final_target = target_sequence[:, -1:].float()
+    for level, feature in enumerate(pyramid):
+        prefix = f"geometry/p{2 ** (level + 1)}"
+        value = feature.float()
+        metrics[f"{prefix}_rms"] = value.square().mean().sqrt()
+        metrics[f"{prefix}_spatial_std"] = (
+            value.flatten(2).std(-1, unbiased=False).mean()
+        )
+        tokens = value.permute(0, 2, 3, 1).reshape(-1, value.shape[1])
+        if len(tokens) > 4096:
+            tokens = tokens[:: max(1, len(tokens) // 4096)][:4096]
+        centered = tokens - tokens.mean(0, keepdim=True)
+        covariance = centered.T @ centered / max(1, len(centered) - 1)
+        eigenvalues = torch.linalg.eigvalsh(covariance).clamp_min(0)
+        probabilities = eigenvalues / eigenvalues.sum().clamp_min(1e-12)
+        metrics[f"{prefix}_effective_rank"] = torch.exp(
+            -(probabilities * probabilities.clamp_min(1e-12).log()).sum()
+        )
+
+        target = torch.nn.functional.interpolate(
+            final_target,
+            size=value.shape[-2:],
+            mode="area",
+        )[:, 0]
+        feature_dx = (value[..., :, 1:] - value[..., :, :-1]).square().mean(1).sqrt()
+        feature_dy = (value[..., 1:, :] - value[..., :-1, :]).square().mean(1).sqrt()
+        target_dx = (target[..., :, 1:] - target[..., :, :-1]).abs()
+        target_dy = (target[..., 1:, :] - target[..., :-1, :]).abs()
+        feature_edges = torch.cat((feature_dx.flatten(), feature_dy.flatten()))
+        target_edges = torch.cat((target_dx.flatten(), target_dy.flatten()))
+        feature_edges = feature_edges - feature_edges.mean()
+        target_edges = target_edges - target_edges.mean()
+        metrics[f"{prefix}_edge_correlation"] = (
+            feature_edges * target_edges
+        ).mean() / (
+            feature_edges.square().mean().sqrt() * target_edges.square().mean().sqrt()
+            + 1e-6
+        )
+    return metrics
 
 
 def build_optimizer(model, training):
@@ -293,7 +370,6 @@ def build_optimizer(model, training):
         ".empty",
         ".scale",
         ".pol.",
-        "mask_embedding",
         "mask_token",
         "level_embedding",
     )
@@ -337,9 +413,7 @@ def validate(
     loss_sum = torch.zeros((), device=device, dtype=torch.float32)
     sample_count = torch.zeros((), device=device, dtype=torch.float32)
     term_sums = {}
-    progress = tqdm(
-        total=batches, disable=writer is None, desc="Validation"
-    )
+    progress = tqdm(total=batches, disable=writer is None, desc="Validation")
     for batch_index in range(batches):
         try:
             batch = next(iterator)
@@ -353,16 +427,22 @@ def validate(
             total_steps=total_steps,
             randomize=False,
         )
+        image_targets = dynamic_image_sequence_for_visible(
+            visible, visible_ptr, batch, cut_times, ssl_config or {}
+        )
+        masked_visible, masked_ptr, patch_mask, removed = (
+            prepare_spatial_masked_visible(
+                visible, visible_ptr, batch, ssl_config or {}, seed=global_step
+            )
+        )
         with training_autocast(device, precision):
             output = model(
-                visible,
-                visible_ptr,
+                masked_visible,
+                masked_ptr,
                 batch.window_t0,
-                batch.window_t1,
+                cut_times,
                 batch.sensor_hw,
-                patch_mask=spatial_mask_for_batch(
-                    batch, ssl_config or {}, seed=0
-                ),
+                patch_mask=patch_mask,
             )
             loss, batch_terms = loss_for_batch(
                 output,
@@ -371,8 +451,16 @@ def validate(
                 future_ptr,
                 cut_times,
                 criterion,
+                image_targets,
                 ssl_config,
                 global_step,
+            )
+        batch_terms["masked_event_ratio"] = removed.sum().float() / visible_ptr[
+            -1
+        ].clamp_min(1)
+        if "pyramid" in output:
+            batch_terms.update(
+                geometric_feature_metrics(output["pyramid"], image_targets)
             )
         batch_size = len(batch.window_t0)
         loss_sum = loss_sum + loss.detach().float() * batch_size
@@ -380,49 +468,46 @@ def validate(
         for name, value in batch_terms.items():
             detached = value.detach().float()
             term_sums[name] = (
-                term_sums.get(name, detached.new_zeros(()))
-                + detached * batch_size
+                term_sums.get(name, detached.new_zeros(())) + detached * batch_size
             )
         progress.update(1)
         if batch_index == 0 and writer:
-            image_target = dynamic_image_for_batch(batch, ssl_config or {})
-            reconstruction, normalized_target = mae_visualization(
-                output["image_predictions"],
-                image_target,
-                output["image_mask"],
-                (ssl_config or {}).get("patch_size", 16),
+            display_frames = [
+                0,
+                image_targets.shape[1] // 2,
+                image_targets.shape[1] - 1,
+            ]
+            finest_prediction = torch.nn.functional.interpolate(
+                output["image_predictions"][0]["values"].float(),
+                size=image_targets.shape[-2:],
+                mode="bilinear",
+                align_corners=False,
+            )
+            max_abs = (ssl_config or {})["dynamic_image"].get("max_abs_value", 10.0)
+            prediction_strip = torch.cat(
+                [
+                    (finest_prediction[0, index : index + 1] * 0.5 + 0.5).clamp(0, 1)
+                    for index in display_frames
+                ],
+                dim=-1,
+            )
+            target_strip = torch.cat(
+                [
+                    (image_targets[0, index : index + 1] / max_abs * 0.5 + 0.5).clamp(
+                        0, 1
+                    )
+                    for index in display_frames
+                ],
+                dim=-1,
             )
             writer.add_image(
-                "val/dynamic_image_prediction",
-                standardized_image_to_display(reconstruction[0, None].detach()),
-                global_step,
+                "val/dynamic_sequence_prediction", prediction_strip, global_step
             )
+            writer.add_image("val/dynamic_sequence_target", target_strip, global_step)
+            full_mask = mask_at_resolution(patch_mask, image_targets.shape[-2:])
             writer.add_image(
-                "val/dynamic_image_target",
-                standardized_image_to_display(normalized_target[0, None].detach()),
-                global_step,
+                "val/spatial_mask", full_mask[0, None].float(), global_step
             )
-            dynamic_settings = (ssl_config or {}).get("dynamic_image", {})
-            writer.add_image(
-                "val/dynamic_image_raw_target",
-                dynamic_image_to_display(
-                    image_target,
-                    dynamic_settings.get("low_percentile", 0.01),
-                    dynamic_settings.get("high_percentile", 0.99),
-                )[0, None].detach(),
-                global_step,
-            )
-            patch_size = (ssl_config or {}).get("patch_size", 16)
-            mask_height = math.ceil(image_target.shape[-2] / patch_size)
-            mask_width = math.ceil(image_target.shape[-1] / patch_size)
-            spatial_mask = torch.nn.functional.interpolate(
-                output["image_mask"].view(
-                    len(image_target), 1, mask_height, mask_width
-                ).float(),
-                size=image_target.shape[-2:],
-                mode="nearest",
-            )
-            writer.add_image("val/spatial_mask", spatial_mask[0], global_step)
     progress.close()
     if distributed.is_initialized():
         distributed.all_reduce(loss_sum)
@@ -430,8 +515,7 @@ def validate(
         for value in term_sums.values():
             distributed.all_reduce(value)
     averaged_terms = {
-        name: value / sample_count.clamp_min(1)
-        for name, value in term_sums.items()
+        name: value / sample_count.clamp_min(1) for name, value in term_sums.items()
     }
     model.train()
     return loss_sum / sample_count.clamp_min(1), averaged_terms, iterator
@@ -443,7 +527,6 @@ def distributed_mean(value):
         distributed.all_reduce(value)
         value /= distributed.get_world_size()
     return value
-
 
 
 def checkpoint(path, model, optimizer, scheduler, global_step, configuration, device):
@@ -522,16 +605,9 @@ def main():
         voxel_size=configuration["ssl"]["voxel_px"],
         future_bins=configuration["ssl"]["future_bins"],
         patch_size=configuration["ssl"]["patch_size"],
-        spatial_decoder_layers=configuration["ssl"].get(
-            "spatial_decoder_layers", 4
-        ),
-        spatial_sampling_points=configuration["ssl"].get(
-            "spatial_sampling_points", 4
-        ),
-        temporal_decoder_layers=configuration["ssl"].get(
-            "temporal_decoder_layers", 2
-        ),
+        temporal_decoder_layers=configuration["ssl"].get("temporal_decoder_layers", 2),
         stochastic_depth_max=settings.get("stochastic_depth_max", 0.0),
+        reconstruction_frames=configuration["ssl"].get("reconstruction_frames", 10),
     ).to(device)
     criterion = SelfSupervisedCriterion().to(device)
     model = (
@@ -590,7 +666,10 @@ def main():
         train_loader.sampler.set_epoch(train_cycle)
     train_iterator = iter(train_loader)
     validation_iterator = iter(validation_loader)
-    validation_batches = min(len(validation_loader), training.get("validation_batches", len(validation_loader)))
+    validation_batches = min(
+        len(validation_loader),
+        training.get("validation_batches", len(validation_loader)),
+    )
     progress = tqdm(
         total=total_steps,
         initial=global_step,
@@ -611,22 +690,28 @@ def main():
             batch,
             training_step=global_step,
             total_steps=total_steps,
-            visible_drop=dataset_config.get("augment", {}).get(
-                "visible_event_drop"
-            ),
+            visible_drop=dataset_config.get("augment", {}).get("visible_event_drop"),
         )
         profile_enabled = (
             global_rank == 0 and global_step % training["profile_every_steps"] == 0
         )
+        image_targets = dynamic_image_sequence_for_visible(
+            visible, visible_ptr, batch, cut_times, configuration["ssl"]
+        )
+        masked_visible, masked_ptr, patch_mask, removed = (
+            prepare_spatial_masked_visible(
+                visible, visible_ptr, batch, configuration["ssl"]
+            )
+        )
         with training_autocast(device, training.get("precision", "fp32")):
             output = model(
-                visible,
-                visible_ptr,
+                masked_visible,
+                masked_ptr,
                 batch.window_t0,
-                batch.window_t1,
+                cut_times,
                 batch.sensor_hw,
                 profile=profile_enabled,
-                patch_mask=spatial_mask_for_batch(batch, configuration["ssl"]),
+                patch_mask=patch_mask,
             )
             loss, terms = loss_for_batch(
                 output,
@@ -635,9 +720,13 @@ def main():
                 future_ptr,
                 cut_times,
                 criterion,
+                image_targets,
                 configuration["ssl"],
                 global_step,
             )
+        terms["masked_event_ratio"] = removed.sum().float() / visible_ptr[-1].clamp_min(
+            1
+        )
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), training["grad_clip"])
@@ -674,9 +763,7 @@ def main():
                 total_steps,
             )
             if writer:
-                writer.add_scalar(
-                    "val/total_loss", validation_loss.item(), global_step
-                )
+                writer.add_scalar("val/total_loss", validation_loss.item(), global_step)
                 for name, value in validation_terms.items():
                     writer.add_scalar(f"val/{name}", value.item(), global_step)
         if global_step % training["checkpoint_every_steps"] == 0:

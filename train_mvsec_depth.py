@@ -13,10 +13,14 @@ from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 from data import MVSECDepthDataset, mvsec_depth_collate
-from losses import depth_metrics, multiscale_depth_loss
+from losses import (
+    depth_metric_sums,
+    finalize_depth_metrics,
+    merge_depth_metric_sums,
+    multiscale_depth_loss,
+)
 from models import (
     EventDepthModel,
-    ScratchFPNDepthModel,
     build_backbone,
     load_kitti_dpt_head,
 )
@@ -95,7 +99,7 @@ def validate(model, loader, device, configuration, writer, epoch):
                     gradient_weight=depth_cfg["gradient_weight"],
                 )
             pixels = int(batch.valid.sum().item())
-            metrics = depth_metrics(
+            batch_metric_sums = depth_metric_sums(
                 prediction,
                 batch.depth,
                 batch.valid,
@@ -104,8 +108,7 @@ def validate(model, loader, device, configuration, writer, epoch):
             )
             loss_sum += loss.float().item() * pixels
             count += pixels
-            for name, value in metrics.items():
-                metric_sums[name] = metric_sums.get(name, 0.0) + value.item() * pixels
+            merge_depth_metric_sums(metric_sums, batch_metric_sums)
             if writer and not visualized:
                 common = dict(
                     min_depth=depth_cfg["min_depth"], max_depth=depth_cfg["max_depth"]
@@ -126,7 +129,7 @@ def validate(model, loader, device, configuration, writer, epoch):
         raise RuntimeError("validation has no valid depth pixels")
     values = {
         "loss": loss_sum / count,
-        **{name: value / count for name, value in metric_sums.items()},
+        **finalize_depth_metrics(metric_sums),
     }
     if writer:
         for name, value in values.items():
@@ -164,25 +167,7 @@ def main():
         initialization_seed=depth_cfg.get("encoder_initialization_seed"),
     )
     architecture = depth_cfg.get("architecture", "dpt")
-    if architecture == "scratch_fpn":
-        if args.dpt_pretrained is not None or depth_cfg.get("dpt_pretrained"):
-            raise ValueError("scratch_fpn cannot load a DPT checkpoint")
-        model = ScratchFPNDepthModel(
-            backbone,
-            neck,
-            decoder_channels=depth_cfg.get("decoder_channels", 128),
-            decoder_initialization_seed=depth_cfg.get(
-                "decoder_initialization_seed"
-            ),
-            min_depth=depth_cfg["min_depth"],
-            max_depth=depth_cfg["max_depth"],
-        ).to(device)
-        report = {
-            "architecture": architecture,
-            "loaded": False,
-            "initialization_seed": depth_cfg.get("decoder_initialization_seed"),
-        }
-    elif architecture == "dpt":
+    if architecture == "dpt":
         model = EventDepthModel(
             backbone,
             neck,

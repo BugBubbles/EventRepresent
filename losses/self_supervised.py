@@ -6,7 +6,6 @@ import torch.nn.functional as functional
 from torch import nn
 
 
-from strategies.spatial_mae import normalized_image_patches
 
 
 def build_future_voxel_targets(
@@ -120,6 +119,126 @@ def build_future_voxel_targets(
     return target_batches
 
 
+def _selected_l1(prediction, target, selection):
+    if not selection.any():
+        return prediction.sum() * 0
+    return functional.l1_loss(prediction[selection], target[selection])
+
+
+def _masked_focal_bce(logits, targets, mask, gamma=2.0):
+    """Class-balanced focal BCE over all masked pixels."""
+    selection = mask[:, None].expand_as(logits)
+    if not selection.any():
+        return logits.sum() * 0
+    selected_logits = logits[selection]
+    selected_targets = targets[selection].float()
+    positive_rate = selected_targets.mean()
+    positive_alpha = (1.0 - positive_rate).clamp(0.05, 0.95)
+    alpha = torch.where(
+        selected_targets.bool(), positive_alpha, 1.0 - positive_alpha
+    )
+    probability = selected_logits.sigmoid()
+    probability_true = torch.where(
+        selected_targets.bool(), probability, 1.0 - probability
+    )
+    bce = functional.binary_cross_entropy_with_logits(
+        selected_logits, selected_targets, reduction="none"
+    )
+    return (alpha * (1.0 - probability_true).pow(gamma) * bce).mean()
+
+
+def multi_scale_dynamic_image_loss(
+    predictions,
+    target_sequence,
+    patch_mask,
+    level_settings,
+    max_abs_value=10.0,
+    nonzero_threshold=1.0e-6,
+    focal_gamma=2.0,
+):
+    """Nonzero-only reconstruction plus masked zero/nonzero focal supervision."""
+    if len(predictions) != len(level_settings):
+        raise ValueError("one spatial loss setting is required per pyramid level")
+    batch_size, frames = target_sequence.shape[:2]
+    normalized_target = target_sequence.float() / float(max_abs_value)
+    first_values = predictions[0]["values"]
+    total = first_values.float().sum() * 0
+    terms = {}
+    for level, (prediction, settings) in enumerate(zip(predictions, level_settings)):
+        values = prediction["values"]
+        occupancy_logits = prediction["occupancy_logits"]
+        if values.shape[:2] != (batch_size, frames):
+            raise ValueError(
+                f"level {level} prediction has invalid shape {tuple(values.shape)}"
+            )
+        if occupancy_logits.shape != values.shape:
+            raise ValueError("occupancy logits must match value prediction shape")
+        target = functional.interpolate(
+            normalized_target.flatten(0, 1)[:, None],
+            size=values.shape[-2:],
+            mode="area",
+        )[:, 0].view(batch_size, frames, *values.shape[-2:])
+        mask = functional.interpolate(
+            patch_mask[:, None].float(),
+            size=values.shape[-2:],
+            mode="nearest",
+        )[:, 0].bool()
+        values_fp32 = values.float()
+        logits_fp32 = occupancy_logits.float()
+        target_nonzero = target.abs() > float(nonzero_threshold)
+        pixel_selection = mask[:, None] & target_nonzero
+        pixel_loss = _selected_l1(values_fp32, target, pixel_selection)
+
+        pred_dx = values_fp32[..., :, 1:] - values_fp32[..., :, :-1]
+        target_dx = target[..., :, 1:] - target[..., :, :-1]
+        mask_dx = mask[..., :, 1:] & mask[..., :, :-1]
+        select_dx = mask_dx[:, None] & (target_dx.abs() > nonzero_threshold)
+        pred_dy = values_fp32[..., 1:, :] - values_fp32[..., :-1, :]
+        target_dy = target[..., 1:, :] - target[..., :-1, :]
+        mask_dy = mask[..., 1:, :] & mask[..., :-1, :]
+        select_dy = mask_dy[:, None] & (target_dy.abs() > nonzero_threshold)
+        gradient_loss = 0.5 * (
+            _selected_l1(pred_dx, target_dx, select_dx)
+            + _selected_l1(pred_dy, target_dy, select_dy)
+        )
+        edge_prediction = torch.cat((pred_dx[select_dx], pred_dy[select_dy]))
+        edge_target = torch.cat((target_dx[select_dx], target_dy[select_dy]))
+        edge_cosine = functional.cosine_similarity(
+            edge_prediction[None], edge_target[None], dim=1, eps=1e-6
+        )[0] if edge_prediction.numel() else values_fp32.new_zeros(())
+        focal_loss = _masked_focal_bce(
+            logits_fp32, target_nonzero, mask, gamma=float(focal_gamma)
+        )
+        masked = mask[:, None].expand_as(target_nonzero)
+        selected_logits = logits_fp32[masked]
+        selected_target = target_nonzero[masked]
+        predicted_nonzero = selected_logits.sigmoid() >= 0.5
+        positive_rate = selected_target.float().mean()
+        predicted_positive_rate = predicted_nonzero.float().mean()
+        true_positive = (predicted_nonzero & selected_target).sum().float()
+        precision = true_positive / predicted_nonzero.sum().clamp_min(1)
+        recall = true_positive / selected_target.sum().clamp_min(1)
+
+        level_loss = (
+            float(settings["pixel_weight"]) * pixel_loss
+            + float(settings["gradient_weight"]) * gradient_loss
+            + float(settings.get("focal_weight", 1.0)) * focal_loss
+        )
+        total = total + float(settings["weight"]) * level_loss
+        prefix = f"spatial_p{2 ** (level + 1)}"
+        terms[f"{prefix}_nonzero_pixel_l1"] = pixel_loss.detach()
+        terms[f"{prefix}_nonzero_gradient_l1"] = gradient_loss.detach()
+        terms[f"{prefix}_occupancy_focal"] = focal_loss.detach()
+        terms[f"{prefix}_edge_cosine"] = edge_cosine.detach()
+        terms[f"{prefix}_target_nonzero_rate"] = positive_rate.detach()
+        terms[f"{prefix}_predicted_nonzero_rate"] = predicted_positive_rate.detach()
+        terms[f"{prefix}_occupancy_precision"] = precision.detach()
+        terms[f"{prefix}_occupancy_recall"] = recall.detach()
+        terms[f"{prefix}_total"] = level_loss.detach()
+    terms["spatial_raw"] = total.detach()
+    return total, terms
+
+
 class SelfSupervisedCriterion(nn.Module):
     def forward(
         self,
@@ -129,8 +248,14 @@ class SelfSupervisedCriterion(nn.Module):
         image_target=None,
         image_mask=None,
         patch_size=16,
-        image_weight=1.0,
         time_weight=1.0,
+        spatial_level_settings=None,
+        max_abs_value=10.0,
+        nonzero_threshold=1.0e-6,
+        focal_gamma=2.0,
+        spatial_to_time_ratio=1.0,
+        spatial_balance_min=0.1,
+        spatial_balance_max=100.0,
     ):
         loss_zero = voxel_predictions.float().sum() * 0
         component_losses = {
@@ -223,26 +348,34 @@ class SelfSupervisedCriterion(nn.Module):
             + 2 * component_losses["time_centroid"]
         )
         image_loss = loss_zero
+        spatial_terms = {}
         if image_prediction is not None and image_target is not None:
             if image_mask is None:
-                raise ValueError("image_mask is required for spatial MAE loss")
-            target_patches, _ = normalized_image_patches(image_target, patch_size)
-            selected_targets = torch.stack(
-                [
-                    patches[mask]
-                    for patches, mask in zip(target_patches, image_mask)
-                ]
+                raise ValueError("image_mask is required for spatial reconstruction")
+            if spatial_level_settings is None:
+                raise ValueError("spatial_level_settings are required")
+            image_loss, spatial_terms = multi_scale_dynamic_image_loss(
+                image_prediction,
+                image_target,
+                image_mask,
+                spatial_level_settings,
+                max_abs_value=max_abs_value,
+                nonzero_threshold=nonzero_threshold,
+                focal_gamma=focal_gamma,
             )
-            if image_prediction.shape != selected_targets.shape:
-                raise ValueError(
-                    f"image prediction/target mismatch: {image_prediction.shape} vs "
-                    f"{selected_targets.shape}"
-                )
-            image_loss = functional.mse_loss(
-                image_prediction, selected_targets.to(image_prediction.dtype)
-            )
-        total_loss = time_weight * time_loss + image_weight * image_loss
+        weighted_time = time_weight * time_loss
+        desired_spatial = weighted_time.detach() * float(spatial_to_time_ratio)
+        spatial_balance = (
+            desired_spatial / image_loss.detach().clamp_min(1.0e-8)
+        ).clamp(float(spatial_balance_min), float(spatial_balance_max))
+        balanced_spatial = image_loss * spatial_balance
+        total_loss = weighted_time + balanced_spatial
         component_losses["time_total"] = time_loss
-        component_losses["image_mse"] = image_loss
+        component_losses.update(spatial_terms)
+        component_losses["spatial_balance_weight"] = spatial_balance.detach()
+        component_losses["spatial_balanced"] = balanced_spatial.detach()
+        component_losses["spatial_to_time_ratio_actual"] = (
+            balanced_spatial.detach() / weighted_time.detach().clamp_min(1.0e-8)
+        )
         component_losses["total"] = total_loss
         return total_loss, component_losses
