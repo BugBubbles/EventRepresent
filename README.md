@@ -15,6 +15,12 @@
 
 模型结构位于 `models/`；随机 mask、DynamicImage 目标和可视化等训练策略位于 `strategies/`，两者不混放。
 
+
+当前推荐的稳健掩码预训练配置为 configs/pretrain_m_mask_stage2.yaml。它使用真实事件删除、10 帧 TESPEC DynamicImage 以及 P2/P4/P8/P16 分层像素/梯度重建；用于消融梯度项的阶段一配置为 configs/pretrain_m_mask_stage1.yaml。
+
+
+稀疏目标修正版在 masked nonzero positions 上计算数值和梯度 L1，并在全部 masked positions 上使用 focal zero/nonzero 分类。空间 loss 会动态对齐 temporal loss 幅度。由于增加 occupancy heads，旧 runs/pretrain_m_mask_stage2 检查点不能原地 resume；新配置写入 runs/pretrain_m_mask_stage2_nonzero。
+
 ## 安装
 
 先安装与本机 CUDA 匹配的 PyTorch，再安装其余依赖。由于使用了自定义的CUDA核函数，所以需要安装cuda-toolkit相关编译工具：

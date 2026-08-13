@@ -1,18 +1,19 @@
 defaults:
   backbone: configs/backbone_l.yaml
   dataset: configs/dataset_gen1.yaml
-
 training:
   seed: 3407
   micro_batch_size: 1
   num_workers: 8
   prefetch_factor: 4
   persistent_workers: true
-  lr: 2.0e-4
-  betas: [0.9, 0.95]
+  lr: 0.0002
+  betas:
+  - 0.9
+  - 0.95
   weight_decay: 0.05
   warmup_steps: 5000
-  min_lr: 1.0e-6
+  min_lr: 1.0e-06
   precision: bf16
   grad_clip: 1.0
   total_steps: 4000000
@@ -20,25 +21,43 @@ training:
   validation_every_steps: 5000
   checkpoint_every_steps: 5000
   profile_every_steps: 100
-  log_dir: runs/pretrain_l
+  log_dir: runs/pretrain_l_nonzero
 ssl:
   voxel_px: 16
   future_bins: 8
   patch_size: 16
-  mask_ratio: 0.5
+  mask_ratio: 0.35
+  reconstruction_frames: 10
+  spatial_levels:
+  - weight: 1.0
+    pixel_weight: 1.0
+    gradient_weight: 0.75
+    focal_weight: 1.0
+  - weight: 0.75
+    pixel_weight: 1.0
+    gradient_weight: 0.5
+    focal_weight: 1.0
+  - weight: 0.5
+    pixel_weight: 1.0
+    gradient_weight: 0.25
+    focal_weight: 1.0
+  - weight: 0.25
+    pixel_weight: 1.0
+    gradient_weight: 0.0
+    focal_weight: 1.0
   dynamic_image:
     mode: long_accumulated
     time_step: 0.005
-    timestamp_scale: 1.0e-6
+    timestamp_scale: 1.0e-06
     cutoff_frequency: 5.0
     events_per_frame: 1500.0
     max_abs_value: 10.0
     low_percentile: 0.01
     high_percentile: 0.99
-  spatial_decoder_layers: 4
-  spatial_sampling_points: 4
   temporal_decoder_layers: 2
-  image_weight_initial: 0.5
-  image_weight_ramp_start: 20000
-  image_weight_ramp_end: 66667
   regularizer_start_steps: 66667
+  nonzero_threshold: 1.0e-06
+  focal_gamma: 2.0
+  spatial_to_time_ratio: 1.0
+  spatial_balance_min: 0.1
+  spatial_balance_max: 100.0

@@ -1,4 +1,4 @@
-pretrained_backbone: runs/distill_m_wo_gamma_beta/model_0090000.ckpt
+pretrained_backbone: runs/pretrain_m_mask_stage2_nonzero/step_0035000.ckpt
 backbone_config: configs/backbone_m.yaml
 depth:
   # Strictly compatible with pretrained/dinov2_vitl14_kitti_dpt_head.pth.
@@ -31,5 +31,5 @@ training:
   weight_decay: 0.01
   grad_clip: 1.0
   precision: bf16
-  log_dir: runs/mvsec_depth_adapter
+  log_dir: runs/mvsec_depth_adapter_stage2_0035000
   log_interval: 10
