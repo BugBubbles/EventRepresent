@@ -199,16 +199,8 @@ def build_backbone(
                 ssl_checkpoint, map_location="cpu", weights_only=True
             )
         state = checkpoint.get("model")
-        if state is None and isinstance(checkpoint.get("student"), dict):
-            state = {
-                name.removeprefix("student_encoder."): value
-                for name, value in checkpoint["student"].items()
-                if name.startswith("student_encoder.")
-            }
         if not isinstance(state, dict):
-            raise RuntimeError(
-                "SSL checkpoint must contain model or student_encoder weights"
-            )
+            raise RuntimeError("SSL checkpoint must contain model weights")
     if "backbone" in pretrained_components:
         backbone_weights = {
             name.removeprefix("backbone."): value

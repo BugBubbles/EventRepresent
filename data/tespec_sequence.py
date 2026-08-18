@@ -95,6 +95,7 @@ class GEN1TESPECSequenceDataset(Dataset):
         signature = "|".join(map(str, event_files)) + f"/{self.stage_duration_us}/{self.sequence_length}/{self.min_events_per_stage}"
         key = hashlib.sha1(signature.encode()).hexdigest()[:16]
         cache_file = cache / f"{self.split}_{key}.npz"
+        self.cache_file = cache_file
         if cache_indices and cache_file.exists():
             cached = np.load(cache_file, allow_pickle=False)
             self.record_file = cached["record_file"]
@@ -136,13 +137,22 @@ class GEN1TESPECSequenceDataset(Dataset):
             self.first_offsets_us = np.asarray(first_offsets, dtype=np.int64)
             self.continuation = np.asarray(continuation, dtype=bool)
             if cache_indices:
-                np.savez_compressed(
-                    cache_file,
-                    record_file=self.record_file,
-                    boundaries=self.boundaries,
-                    first_offsets_us=self.first_offsets_us,
-                    continuation=self.continuation.astype(np.uint8),
-                )
+                # Write atomically so an interrupted process never leaves a partial
+                # cache under the final filename. DDP additionally serializes cache
+                # construction to rank 0 in ``train_pretrain.py``.
+                temporary = cache_file.parent / f".{cache_file.name}.{os.getpid()}.tmp.npz"
+                try:
+                    np.savez_compressed(
+                        temporary,
+                        record_file=self.record_file,
+                        boundaries=self.boundaries,
+                        first_offsets_us=self.first_offsets_us,
+                        continuation=self.continuation.astype(np.uint8),
+                    )
+                    os.replace(temporary, cache_file)
+                finally:
+                    if temporary.exists():
+                        temporary.unlink()
 
         self.records_by_file = [[] for _ in self.files]
         for record_index, file_index in enumerate(self.record_file.tolist()):

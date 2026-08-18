@@ -78,9 +78,9 @@ def training_autocast(device, precision):
     raise ValueError(f"unsupported precision: {precision}")
 
 
-def build_loader(dataset_cfg, training_cfg, split, rank, world_size, shuffle_streams):
+def build_dataset(dataset_cfg, split):
     augment = dataset_cfg.get("augment", {}) if split == "train" else {}
-    dataset = GEN1TESPECSequenceDataset(
+    return GEN1TESPECSequenceDataset(
         root=dataset_cfg["root"],
         split=split,
         sensor_hw=dataset_cfg.get("sensor_hw", (240, 304)),
@@ -93,6 +93,9 @@ def build_loader(dataset_cfg, training_cfg, split, rank, world_size, shuffle_str
         augment=augment,
         max_open_files=dataset_cfg.get("max_open_files", 8),
     )
+
+
+def build_loader(dataset, training_cfg, rank, world_size, shuffle_streams):
     sampler = TESPECStreamBatchSampler(
         dataset,
         int(training_cfg["micro_batch_size"]),
@@ -408,13 +411,50 @@ def main():
             raise RuntimeError("distributed pretraining currently requires CUDA/NCCL")
         distributed.init_process_group("nccl")
 
+    def startup(message):
+        if global_rank == 0:
+            print(f"[startup] {message}", flush=True)
+
+    startup(
+        f"distributed ready: world_size={world_size}, device={device}, "
+        f"precision={training.get('precision', 'fp32')}"
+    )
+
+    # Index construction is an expensive one-time CPU/I/O operation. In DDP only
+    # rank 0 is allowed to create the shared cache; the remaining ranks wait and
+    # then reopen the completed cache instead of racing to write the same .npz.
+    train_dataset = val_dataset = None
+    if world_size == 1 or global_rank == 0:
+        startup("loading/building GEN1 train sequence index ...")
+        train_dataset = build_dataset(configuration["dataset"], "train")
+        startup(
+            f"train index ready: {len(train_dataset):,} sequences, "
+            f"{sum(bool(x) for x in train_dataset.records_by_file):,} recordings "
+            f"({train_dataset.cache_file})"
+        )
+        startup("loading/building GEN1 val sequence index ...")
+        val_dataset = build_dataset(configuration["dataset"], "val")
+        startup(
+            f"val index ready: {len(val_dataset):,} sequences, "
+            f"{sum(bool(x) for x in val_dataset.records_by_file):,} recordings "
+            f"({val_dataset.cache_file})"
+        )
+    if world_size > 1:
+        distributed.barrier()
+        if global_rank != 0:
+            train_dataset = build_dataset(configuration["dataset"], "train")
+            val_dataset = build_dataset(configuration["dataset"], "val")
+
     train_loader, train_sampler = build_loader(
-        configuration["dataset"], training, "train", global_rank, world_size, True
+        train_dataset, training, global_rank, world_size, True
     )
     val_loader, val_sampler = build_loader(
-        configuration["dataset"], training, "val", global_rank, world_size, False
+        val_dataset, training, global_rank, world_size, False
     )
+    startup("building TESPEC model ...")
     model = build_model(configuration, backbone_config).to(device)
+    trainable_parameters = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    startup(f"model ready: {trainable_parameters / 1e6:.3f} M trainable parameters")
     criterion = TESPECMAELoss(int(ssl_cfg.get("patch_size", 32))).to(device)
     if world_size > 1:
         model = DistributedDataParallel(model, device_ids=[local_rank], find_unused_parameters=False)
@@ -450,6 +490,10 @@ def main():
     train_sampler.set_epoch(epoch)
     iterator = iter(train_loader)
     recurrent_state = dynamic_state = None
+    startup(
+        f"starting training: steps={total_steps:,}, sequence_length={configuration['dataset']['sequence_length']}, "
+        f"stage={configuration['dataset']['stage_duration_ms']} ms"
+    )
     progress = tqdm(total=total_steps, initial=global_step, disable=global_rank != 0, desc="TESPEC steps")
 
     while global_step < total_steps:

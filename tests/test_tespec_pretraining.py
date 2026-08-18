@@ -83,3 +83,77 @@ def test_recurrent_latent_state_changes_next_stage_without_future_leakage():
         reset = model(stage2, ptr, t0, t1, hw, patch_mask=mask)
     assert first["recurrent_state"].shape == (1, 8, 32)
     assert not torch.allclose(carried["image_prediction"], reset["image_prediction"])
+
+
+def test_carried_recurrent_stage_keeps_learned_initializer_in_autograd_graph():
+    """Regression for DDP reducer failures on stage > 0.
+
+    The learned latent initializer is numerically inactive when a recurrent state is
+    carried, but DDP still requires it to participate in every stage graph when
+    ``find_unused_parameters=False``. Its carried-stage gradient should therefore be
+    present and exactly zero rather than ``None``.
+    """
+    torch.manual_seed(7)
+    model = EventSSLModel(
+        embed_dim=32,
+        num_heads=4,
+        layers_per_stage=1,
+        latent_tokens=8,
+        dropout=0.0,
+        sampling={
+            "d": 4,
+            "l": 4,
+            "base_radius": [0.02, 0.04, 0.08, 0.12],
+            "delta_radius": [0.03, 0.06, 0.12, 0.20],
+            "support_radius": [0.06, 0.12, 0.24, 0.40],
+            "sigma": [0.045, 0.09, 0.18, 0.30],
+        },
+        decoder_hidden_channels=32,
+    )
+    ptr = torch.tensor([0, 48])
+    t0 = torch.tensor([0.0])
+    t1 = torch.tensor([50_000.0])
+    hw = torch.tensor([[24, 32]])
+    mask = torch.zeros(1, 1, 1, dtype=torch.bool)
+    stage = make_events()
+
+    with torch.no_grad():
+        initial = model(stage, ptr, t0, t1, hw, patch_mask=mask)
+    carried_state = initial["recurrent_state"].detach()
+
+    model.zero_grad(set_to_none=True)
+    output = model(
+        stage,
+        ptr,
+        t0,
+        t1,
+        hw,
+        patch_mask=mask,
+        recurrent_state=carried_state,
+    )
+    output["recurrent_state"].sum().backward()
+    gradient = model.backbone.latents.grad
+    assert gradient is not None
+    assert torch.count_nonzero(gradient) == 0
+
+
+def test_obsolete_distillation_temporal_pooling_is_removed_from_backbone():
+    model = EventSSLModel(
+        embed_dim=32,
+        num_heads=4,
+        layers_per_stage=1,
+        latent_tokens=8,
+        dropout=0.0,
+        sampling={
+            "d": 4,
+            "l": 4,
+            "base_radius": [0.02, 0.04, 0.08, 0.12],
+            "delta_radius": [0.03, 0.06, 0.12, 0.20],
+            "support_radius": [0.06, 0.12, 0.24, 0.40],
+            "sigma": [0.045, 0.09, 0.18, 0.30],
+        },
+        decoder_hidden_channels=32,
+    )
+    parameter_names = dict(model.named_parameters())
+    assert "backbone.pool_proj.weight" not in parameter_names
+    assert "backbone.pool_proj.bias" not in parameter_names

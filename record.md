@@ -2,6 +2,85 @@
 
 > **阅读顺序**：任何后续开发/调试先读本文件，再读 `doc/`。本记录描述的是当前有效实现；旧 stage1/stage2/stage3 配置代表历史实验，不应反向推断当前预训练代码。
 
+## 2026-08-18：DDP reducer 修复、索引并发修复与自蒸馏分支移除
+
+### 1. 服务器多卡报错定位
+
+4 卡 TESPEC 训练在第 2 个 causal stage 前触发：
+
+```text
+RuntimeError: Expected to have finished reduction in the prior iteration ...
+Parameter indices which did not receive grad: 400 401
+```
+
+对 `configs/pretrain_m.yaml` 实例化后的参数顺序进行核对，原 parameter 400/401 精确对应：
+
+```text
+backbone.pool_proj.weight
+backbone.pool_proj.bias
+```
+
+该 `pool_proj` 只服务旧自蒸馏分支的 16-bin `temporal_features`，当前 TESPEC 图像重建 loss 完全不消费这条支路。因此第一个 50 ms stage backward 后这两个参数没有梯度，`DistributedDataParallel(find_unused_parameters=False)` 在下一 stage forward 前检测到上一轮 reduction 不完整并报错。
+
+由于自蒸馏已经明确废弃，本轮不使用 `find_unused_parameters=True` 掩盖问题，而是从 `EventBackbone` 删除 `pool_proj`、`_pool()` 和 `BackboneOutput.temporal_features`，彻底移除无效计算和参数。
+
+同时修复第二个 recurrent DDP 隐患：当 stage > 0 直接使用 carried latent state 时，learned `backbone.latents` 在原实现中也会从计算图消失。现在 carried-stage 初始化采用：
+
+```python
+z = carried_latents + base_latents * 0.0
+```
+
+数值上 recurrent state 完全不变，但 learned initializer 仍留在 autograd graph 中并得到零梯度而不是 `None`，因此每个 stage 的 DDP parameter participation 保持稳定。新流/reset 时仍按原语义使用 learned latents。
+
+### 2. GEN1 索引与多卡启动
+
+用户提供的已构建索引已检查：
+
+- train：112,541 个 sequence，1,459 个 recording；
+- val：33,483 个 sequence，429 个 recording；
+- 每个 sequence 的 `boundaries` 为 16 个边界、`first_offsets_us` 为 15 个 stage offset，`continuation` 字段完整。
+
+没有发现索引损坏。
+
+`train_pretrain.py` 现在在 DDP 下只允许 rank 0 构建 train/val cache，其余 rank 在 barrier 后只加载完成的 `.npz`，避免 4 个进程重复扫描 GEN1 并竞争写同一个文件。`data/tespec_sequence.py` 的 cache 写入也改为临时文件 + `os.replace()` 原子替换，避免中断时留下半写入缓存。
+
+训练启动阶段新增 rank-0 可见日志，依次报告 distributed 初始化、train/val index 状态、sequence/recording 数量、模型构建与参数量、正式开始训练。这样服务器上不会再出现长时间只有 CUDA context 占用却完全没有可观察状态的情况。
+
+### 3. 自蒸馏完整移除
+
+已删除不再使用的 teacher-student 自蒸馏分支及其专属资源：
+
+- `train_distill.py`；
+- `models/distillation.py`；
+- `losses/distillation.py`；
+- `strategies/distillation.py`；
+- `configs/distill_*.yaml`；
+- 所有仅引用 distillation checkpoint 的 legacy depth/stage1 配置；
+- `tests/test_distillation.py`；
+- `doc/distillation.md`；
+- `export_descriptor.py`（原实现只服务 distillation checkpoint 导出）；
+- `models/losses/strategies __init__` 中对应导出。
+
+`EventBackbone` 中唯一由自蒸馏消费的 temporal pooling 分支也随之删除。后续不得重新依赖 `temporal_features`、teacher EMA、prototype/Sinkhorn 等已删除接口。
+
+### 4. checkpoint 兼容性说明
+
+移除 `backbone.pool_proj.*` 后，旧自蒸馏 checkpoint 与本次 DDP 修复之前保存的 TESPEC checkpoint 不再保证 strict state-dict 兼容。当前正式 TESPEC 训练应从本次代码重新开始；本项目已经不再承诺加载已废弃自蒸馏 checkpoint。
+
+### 5. 本轮验证
+
+当前交付环境无 CUDA，因此不能直接执行服务器上的 NCCL/CUDA DGA 路径；已完成以下 backend-independent / CPU-reference 验证：
+
+- `python -m compileall -q .`：通过；
+- `EVENT_SSL_DISABLE_CUDA_EXT=1 PYTHONPATH=. pytest -q tests`：**15 passed, 2 skipped**；
+- 以正式 `configs/pretrain_m.yaml` 构建 M 模型，使用 2-process Gloo `DistributedDataParallel(find_unused_parameters=False)` 连续执行 4 个 causal stage 的 `forward -> backward -> carried recurrent state`：两个 rank 均通过，未再触发 reducer unfinished/unused-parameter 错误；
+- synthetic GEN1 `.dat` 通过真实 `train_pretrain.py` 完成 1 optimizer step（3×50 ms），成功执行 index build/cache、startup logging、DataLoader、TESPEC target、模型前向/反向、optimizer/scheduler 与 checkpoint；
+- 用户上传的 train/val `.npz` index 已能正常 `np.load(..., allow_pickle=False)` 并通过基本 shape/count 完整性检查。
+
+服务器重新运行时仍需用 NCCL/CUDA 做最终 smoke；若仍报 DDP unused parameter，应使用 `TORCH_DISTRIBUTED_DEBUG=DETAIL` 获取新的参数名，不能重新用 `find_unused_parameters=True` 掩盖结构问题。
+
+---
+
 ## 2026-08-18：TESPEC 因果预训练、DPT 原生金字塔与工程清理
 
 ### 1. 修改目标
@@ -199,15 +278,12 @@ runs/
       checkpoints/{last.ckpt,best.ckpt}
       tensorboard/
       artifacts/
-  distill/
-    <experiment>/...
 ```
 
 策略：
 
 - 预训练：周期覆盖 `last.ckpt`；验证更优覆盖 `best.ckpt`；默认只每 100k 保存 milestone，并最多保留 4 个；
 - MVSEC depth：只保留 `last.ckpt` 和 `best.ckpt`，不再每 epoch 生成一个 checkpoint；
-- distillation：`last.ckpt` + 稀疏 milestone；
 - TensorBoard 与 checkpoint 分目录；
 - 若环境未安装 tensorboard，`utils/tensorboard.py` 提供 no-op writer，使 Python/debug/smoke 不因为可选日志依赖直接失败。
 
@@ -227,20 +303,19 @@ runs/
 - `test_ssl_loss_smoke.py`
 - `test_training_logic.py`
 
-当前保留/新增 8 个核心 test 文件：
+当前保留/新增 7 个核心 test 文件：
 
 ```text
 tests/test_cuda_ops.py
 tests/test_depth_metrics.py
 tests/test_depth_tail.py
-tests/test_distillation.py
 tests/test_dpt_native_pyramid.py
 tests/test_mvsec_window.py
 tests/test_smoke.py
 tests/test_tespec_pretraining.py
 ```
 
-测试职责按 CUDA 核心、深度 metric/head、蒸馏兼容、DPT 原生金字塔、MVSEC 可配置窗口、基础模型 smoke、TESPEC 因果/target/loss 分开。
+测试职责按 CUDA 核心、深度 metric/head、DPT 原生金字塔、MVSEC 可配置窗口、基础模型 smoke、TESPEC 因果/target/loss/DDP 参数参与回归分开。
 
 `.gitignore` 同步忽略 Python cache、pytest cache、`.cache/`、`runs/` 和 `pretrained/`。
 
@@ -251,7 +326,7 @@ tests/test_tespec_pretraining.py
 在当前无 CUDA 环境已完成：
 
 - `python -m compileall -q .`；
-- `EVENT_SSL_DISABLE_CUDA_EXT=1 PYTHONPATH=. pytest -q tests`：**18 passed, 2 skipped**；
+- `EVENT_SSL_DISABLE_CUDA_EXT=1 PYTHONPATH=. pytest -q tests`：**15 passed, 2 skipped**；
 - synthetic GEN1-format 数据上的 **1 optimizer step 因果 TESPEC pretraining**，成功创建统一 run layout 和 checkpoint；
 - DPT native pyramid 的 adapter/reassemble/full-forward CPU test；
 - S/M/L 配置可解析并可构建模型、参数量可统计。

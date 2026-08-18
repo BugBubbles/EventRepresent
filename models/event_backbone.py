@@ -28,7 +28,6 @@ class BackboneOutput:
     visible_coords_pixel: torch.Tensor
     visible_coords_norm: torch.Tensor
     event_ptr: torch.Tensor
-    temporal_features: list
     regularizers: dict
     recurrent_state: torch.Tensor
 
@@ -98,7 +97,6 @@ class EventBackbone(nn.Module):
                     LocalLayer(dim, heads, cfg, dropout, drop_path)
                 )
         self.latents = nn.Parameter(torch.randn(latent_tokens, dim) * 0.02)
-        self.pool_proj = nn.Linear(dim * 2 + 1, dim)
         self.dim = dim
         self.layers_per_stage = layers_per_stage
 
@@ -110,18 +108,6 @@ class EventBackbone(nn.Module):
             normalized_coordinates[:, 0] = 2 * normalized_coordinates[:, 0] / (sensor_width - 1) - 1; normalized_coordinates[:, 1] = 2 * normalized_coordinates[:, 1] / (sensor_height - 1) - 1; normalized_coordinates[:, 2] = 2 * (normalized_coordinates[:, 2] - window_start_times[sample_index]) / (window_end_times[sample_index] - window_start_times[sample_index]).clamp_min(1) - 1
             normalized_samples.append(normalized_coordinates)
         return torch.cat(normalized_samples)
-
-    def _pool(self, x, coords, ptr, t0, t1):
-        result = []
-        for b in range(len(t0)):
-            s, e = int(ptr[b]), int(ptr[b + 1])
-            bins = ((coords[s:e, 2] + 1) * 0.5 * 16).long().clamp(0, 15)
-            z = []
-            for i in range(16):
-                a = x[s:e][bins == i]
-                z.append(torch.cat((a.mean(0) if len(a) else x.new_zeros(self.dim), a.max(0).values if len(a) else x.new_zeros(self.dim), x.new_tensor([float(len(a))]).log1p())))
-            result.append(self.pool_proj(torch.stack(z)))
-        return torch.stack(result)
 
     def forward(self, events, event_ptr, window_start_times, window_end_times, sensor_shapes, profiler=None, recurrent_state=None, recurrent_reset=None):
         coords = self.normalize(events, event_ptr, window_start_times, window_end_times, sensor_shapes).float()
@@ -138,13 +124,17 @@ class EventBackbone(nn.Module):
                     f"recurrent_state shape {tuple(recurrent_state.shape)} does not match "
                     f"expected {tuple(base_latents.shape)}"
                 )
-            z = recurrent_state.to(device=x.device, dtype=x.dtype)
+            carried_latents = recurrent_state.to(device=x.device, dtype=x.dtype)
             if recurrent_reset is not None:
                 reset = recurrent_reset.to(device=x.device, dtype=torch.bool).view(-1, 1, 1)
-                z = torch.where(reset, base_latents, z)
+                z = torch.where(reset, base_latents, carried_latents)
+            else:
+                # DDP executes one forward/backward per causal stage. On carried
+                # stages the learned initializer is numerically inactive, but it must
+                # remain in the autograd graph so DDP does not classify it as unused.
+                z = carried_latents + base_latents * 0.0
         fs = []
         zs = []
-        ts = []
         regs = {
             "offset_mag": x.new_zeros(()),
             "kernel_repulsion": x.new_zeros(()),
@@ -163,6 +153,13 @@ class EventBackbone(nn.Module):
             with (profiler.scope("backbone/global_latent", events.device) if profiler else __import__('contextlib').nullcontext()): x, z = self.global_blocks[stage](x, z, event_ptr)
             fs.append(x)
             zs.append(z)
-            ts.append(self._pool(x, coords, event_ptr, window_start_times, window_end_times))
         regs = {k: v / (4 * self.layers_per_stage) for k, v in regs.items()}
-        return BackboneOutput(fs, zs, events[:, :3], coords, event_ptr, ts, regs, zs[-1])
+        return BackboneOutput(
+            event_features=fs,
+            latent_features=zs,
+            visible_coords_pixel=events[:, :3],
+            visible_coords_norm=coords,
+            event_ptr=event_ptr,
+            regularizers=regs,
+            recurrent_state=zs[-1],
+        )

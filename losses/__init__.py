@@ -6,10 +6,9 @@ from .depth import (
     finalize_depth_metrics,
     merge_depth_metric_sums,
 )
-from .distillation import DistillationCriterion
 
 __all__ = [
     "SelfSupervisedCriterion", "build_future_voxel_targets", "TESPECMAELoss",
     "multiscale_depth_loss", "depth_metric_sums", "finalize_depth_metrics",
-    "merge_depth_metric_sums", "DistillationCriterion",
+    "merge_depth_metric_sums"
 ]

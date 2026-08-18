@@ -17,7 +17,6 @@ runs/<task>/<experiment>/
 ```text
 runs/pretrain/tespec_m/
 runs/depth/mvsec_tespec_m/
-runs/distill/distill_m/
 ```
 
 ## Checkpoint 规则
@@ -37,10 +36,6 @@ runs/distill/distill_m/
 - `best.ckpt`
 
 不再每个 epoch 保留重复 checkpoint。
-
-### Distillation
-
-采用 `last.ckpt + sparse milestone`，避免高频 step 文件占满磁盘。
 
 ## TensorBoard
 

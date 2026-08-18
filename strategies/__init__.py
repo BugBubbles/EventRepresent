@@ -13,7 +13,6 @@ from .tespec import (
     update_dynamic_image_state,
     dynamic_image_to_display,
 )
-from .distillation import mask_temporal_bins
 
 __all__ = [
     "mae_visualization",
@@ -25,5 +24,4 @@ __all__ = [
     "reset_dynamic_image_state",
     "update_dynamic_image_state",
     "dynamic_image_to_display",
-    "mask_temporal_bins",
 ]
