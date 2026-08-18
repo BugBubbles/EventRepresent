@@ -14,8 +14,9 @@ import torch.distributed as distributed
 import yaml
 from torch.nn.parallel import DistributedDataParallel
 from torch.optim.lr_scheduler import LambdaLR
-from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
+from utils.tensorboard import make_summary_writer
+from utils import resolve_run_layout, prune_step_checkpoints
 
 from losses import DistillationCriterion
 from models import EventTeacherStudentModel
@@ -380,8 +381,14 @@ def main():
     )
     if arguments.weights and not arguments.resume:
         load_weights(arguments.weights, model, device)
-    output_directory = Path(training["log_dir"])
-    writer = SummaryWriter(output_directory) if global_rank == 0 else None
+    run = resolve_run_layout(
+        configuration,
+        task="distill",
+        default_name=Path(arguments.config).stem,
+    )
+    if global_rank == 0:
+        run.write_config(configuration)
+    writer = make_summary_writer(run.tensorboard) if global_rank == 0 else None
     grad_accum_steps = int(training.get("grad_accum_steps", 1))
     train_cycle = (global_step * grad_accum_steps) // max(1, len(train_loader))
     if isinstance(train_loader.sampler, torch.utils.data.DistributedSampler):
@@ -496,21 +503,27 @@ def main():
                         writer.add_scalar(f"val/{name}", value.item(), global_step)
         if global_step % training["checkpoint_every_steps"] == 0:
             checkpoint(
-                output_directory / f"step_{global_step:07d}.ckpt",
+                run.checkpoints / "last.ckpt",
                 model,
                 optimizer,
                 scheduler,
                 global_step,
                 configuration,
             )
-            checkpoint(
-                output_directory / "last.ckpt",
-                model,
-                optimizer,
-                scheduler,
-                global_step,
-                configuration,
-            )
+            milestone_every = int(training.get("milestone_every_steps", 100000))
+            if global_step % milestone_every == 0:
+                checkpoint(
+                    run.checkpoints / f"step_{global_step:07d}.ckpt",
+                    model,
+                    optimizer,
+                    scheduler,
+                    global_step,
+                    configuration,
+                )
+                if global_rank == 0:
+                    prune_step_checkpoints(
+                        run.checkpoints, int(training.get("keep_milestones", 4))
+                    )
     progress.close()
     if writer:
         writer.close()

@@ -24,7 +24,12 @@ def _seeded_cpu_initialization(seed):
 
 
 class DPTSpatialAdapter(nn.Module):
-    """Map frozen spatial-neck maps to DPT's 1024-channel token interface."""
+    """Map native P2/P4/P8/P16 maps to DPT's 1024-channel token interface.
+
+    Spatial resolution is preserved.  Each level also emits a learned global
+    readout token so the frozen DPT readout MLP does not have to treat a simple
+    token mean as a surrogate DINOv2 CLS token.
+    """
 
     def __init__(self, in_channels=128, out_channels=1024, hidden_channels=256):
         super().__init__()
@@ -39,17 +44,28 @@ class DPTSpatialAdapter(nn.Module):
                 for _ in range(4)
             ]
         )
+        self.readout = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.AdaptiveAvgPool2d(1),
+                    nn.Flatten(1),
+                    nn.Linear(out_channels, out_channels),
+                    nn.GELU(),
+                )
+                for _ in range(4)
+            ]
+        )
 
-    def forward(self, pyramid, sensor_hw, patch_size):
-        patch_h = (int(sensor_hw[:, 0].max()) + patch_size - 1) // patch_size
-        patch_w = (int(sensor_hw[:, 1].max()) + patch_size - 1) // patch_size
-        tokens = []
-        for features, adapter in zip(pyramid, self.layers):
-            features = functional.interpolate(
-                features, (patch_h, patch_w), mode="bilinear", align_corners=False
-            )
-            tokens.append(adapter(features).flatten(2).transpose(1, 2))
-        return tokens, patch_h, patch_w
+    def forward(self, pyramid, sensor_hw=None, patch_size=None):
+        if len(pyramid) != 4:
+            raise ValueError(f"expected P2/P4/P8/P16, got {len(pyramid)} levels")
+        tokens, readout_tokens, spatial_shapes = [], [], []
+        for features, adapter, readout in zip(pyramid, self.layers, self.readout):
+            adapted = adapter(features)
+            spatial_shapes.append(tuple(map(int, adapted.shape[-2:])))
+            tokens.append(adapted.flatten(2).transpose(1, 2))
+            readout_tokens.append(readout(adapted))
+        return tokens, readout_tokens, spatial_shapes
 
 
 class EventDepthModel(nn.Module):
@@ -101,8 +117,10 @@ class EventDepthModel(nn.Module):
 
     def train(self, mode=True):
         super().train(mode)
-        self.backbone.eval()
-        self.neck.eval()
+        if not any(parameter.requires_grad for parameter in self.backbone.parameters()):
+            self.backbone.eval()
+        if not any(parameter.requires_grad for parameter in self.neck.parameters()):
+            self.neck.eval()
         if self.freeze_dpt:
             self.dpt_head.eval()
         return self
@@ -115,10 +133,14 @@ class EventDepthModel(nn.Module):
             encoded.visible_coords_pixel[:, :2],
             encoded.event_ptr,
         )
-        tokens, patch_h, patch_w = self.spatial_adapter(
+        tokens, readout_tokens, spatial_shapes = self.spatial_adapter(
             pyramid, sensor_hw, self.patch_size
         )
-        depth = self.dpt_head(tokens, patch_h, patch_w)
+        depth = self.dpt_head(
+            tokens,
+            spatial_shapes=spatial_shapes,
+            readout_tokens=readout_tokens,
+        )
         depth = functional.interpolate(
             depth,
             size=(int(sensor_hw[:, 0].max()), int(sensor_hw[:, 1].max())),

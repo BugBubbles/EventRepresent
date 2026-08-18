@@ -1,93 +1,70 @@
-"""Step-driven distributed self-supervised pretraining entrypoint."""
-
+"""Causal, stream-contiguous TESPEC-style pretraining for the raw-event backbone."""
 from __future__ import annotations
-import argparse, contextlib, math, os, random
+
+import argparse
+import contextlib
+import math
+import os
+import random
 from pathlib import Path
+
 import numpy as np
 import torch
 import torch.distributed as distributed
 import yaml
 from torch.nn.parallel import DistributedDataParallel
 from torch.optim.lr_scheduler import LambdaLR
-from torch.utils.data import DataLoader, DistributedSampler
-from torch.utils.tensorboard import SummaryWriter
+from torch.utils.data import DataLoader
 from tqdm import tqdm
-from data import GEN1EventDataset, packed_collate
-from losses import SelfSupervisedCriterion, build_future_voxel_targets
+
+from data import (
+    GEN1TESPECSequenceDataset,
+    TESPECStreamBatchSampler,
+    tespec_sequence_collate,
+)
+from losses import TESPECMAELoss
 from models import EventSSLModel
 from strategies import (
-    build_dynamic_image_sequence_targets,
     dynamic_image_to_display,
     filter_events_by_spatial_mask,
-    mask_at_resolution,
     random_patch_mask,
+    update_dynamic_image_state,
 )
+from utils.tensorboard import make_summary_writer
+from utils import resolve_run_layout, prune_step_checkpoints
+
+
+def read_yaml(path):
+    return yaml.safe_load(Path(path).read_text())
 
 
 def validate_configuration(configuration, backbone_config):
     training = configuration["training"]
     ssl = configuration["ssl"]
+    data_cfg = configuration["dataset"]
     model = backbone_config["model"]
-    stages = model.get("num_stages", 4)
-    layers_per_stage = model["local_layers_per_stage"]
-    if stages != 4:
-        raise ValueError("the current Backbone and pyramid require exactly four stages")
-    if (
-        model.get("num_local_layers", stages * layers_per_stage)
-        != stages * layers_per_stage
-    ):
-        raise ValueError(
-            "num_local_layers must equal num_stages * local_layers_per_stage"
-        )
+    if model.get("num_stages", 4) != 4:
+        raise ValueError("the current event backbone requires exactly four stages")
     if model["embed_dim"] % model["num_heads"]:
         raise ValueError("embed_dim must be divisible by num_heads")
     if model["embed_dim"] % 32:
-        raise ValueError("embed_dim must be divisible by 32 for pyramid GroupNorm")
-    stochastic_depth = model.get("stochastic_depth_max", 0.0)
-    if not 0 <= stochastic_depth < 1:
-        raise ValueError("stochastic_depth_max must be in [0,1)")
-    pyramid = backbone_config.get("pyramid", {})
-    if pyramid.get("channels", model["embed_dim"]) != model["embed_dim"]:
-        raise ValueError("pyramid channels must equal model embed_dim")
-    if len(pyramid.get("scales", [2, 4, 8, 16])) != 4:
-        raise ValueError("the current spatial pyramid requires four scales")
-    if not 0 < ssl["mask_ratio"] < 1:
-        raise ValueError("mask_ratio must be strictly between zero and one")
-    if ssl["patch_size"] <= 0 or ssl["future_bins"] <= 0 or ssl["voxel_px"] <= 0:
-        raise ValueError("patch_size, future_bins, and voxel_px must be positive")
-    if ssl.get("reconstruction_frames", 0) <= 0:
-        raise ValueError("reconstruction_frames must be positive")
-    levels = ssl.get("spatial_levels", [])
-    if len(levels) != 4:
-        raise ValueError("ssl.spatial_levels must contain P2, P4, P8 and P16")
-    for level in levels:
-        for name in ("weight", "pixel_weight", "gradient_weight", "focal_weight"):
-            if level.get(name, -1) < 0:
-                raise ValueError(f"spatial level {name} must be non-negative")
-    if ssl.get("nonzero_threshold", 0) < 0 or ssl.get("focal_gamma", -1) < 0:
-        raise ValueError("nonzero_threshold and focal_gamma must be non-negative")
-    if ssl.get("spatial_to_time_ratio", 0) <= 0:
-        raise ValueError("spatial_to_time_ratio must be positive")
-    balance_min = ssl.get("spatial_balance_min", 0.1)
-    balance_max = ssl.get("spatial_balance_max", 100.0)
-    if not 0 < balance_min <= balance_max:
-        raise ValueError("invalid spatial balance bounds")
+        raise ValueError("embed_dim must be divisible by 32 for GroupNorm")
+    if len(backbone_config.get("pyramid", {}).get("scales", [2, 4, 8, 16])) != 4:
+        raise ValueError("DPT-compatible pyramid must contain P2/P4/P8/P16")
+    if int(data_cfg["sequence_length"]) <= 0 or float(data_cfg["stage_duration_ms"]) <= 0:
+        raise ValueError("sequence_length and stage_duration_ms must be positive")
+    if not 0 < float(ssl["mask_ratio"]) < 1:
+        raise ValueError("mask_ratio must be in (0,1)")
+    if int(ssl["patch_size"]) <= 0:
+        raise ValueError("patch_size must be positive")
     dynamic = ssl["dynamic_image"]
-    if dynamic.get("mode") != "long_accumulated":
-        raise ValueError("only TESPEC long_accumulated DynamicImage is supported")
-    for name in (
-        "time_step",
-        "timestamp_scale",
-        "cutoff_frequency",
-        "events_per_frame",
-        "max_abs_value",
-    ):
-        if dynamic[name] <= 0:
+    for name in ("bin_size_ms", "cutoff_frequency", "normalization_factor", "contrast_threshold"):
+        if float(dynamic[name]) <= 0:
             raise ValueError(f"dynamic_image.{name} must be positive")
-    if not 0 <= dynamic["low_percentile"] < dynamic["high_percentile"] <= 1:
-        raise ValueError("invalid DynamicImage display percentile range")
-    if training["warmup_steps"] >= training["total_steps"]:
+    if int(training["warmup_steps"]) >= int(training["total_steps"]):
         raise ValueError("warmup_steps must be smaller than total_steps")
+    if int(training.get("tbptt_stages", 1)) <= 0:
+        raise ValueError("tbptt_stages must be positive")
 
 
 def training_autocast(device, precision):
@@ -98,465 +75,304 @@ def training_autocast(device, precision):
         if not torch.cuda.is_bf16_supported():
             raise RuntimeError("BF16 training was requested but is not supported")
         return torch.autocast(device_type="cuda", dtype=torch.bfloat16)
-    raise ValueError(f"unsupported precision: {precision}; use fp32 or bf16")
+    raise ValueError(f"unsupported precision: {precision}")
 
 
-def build_loader(
-    dataset_config, split_name, training_config, world_size, rank, shuffle
-):
-    options = {
-        name: value
-        for name, value in dataset_config.items()
-        if name not in {"cache_indices", "cache_dir", "split"}
-    }
-    if not shuffle:
-        options["augment"] = {}
-    dataset = GEN1EventDataset(
-        split=split_name, cache_dir=dataset_config["cache_dir"], **options
+def build_loader(dataset_cfg, training_cfg, split, rank, world_size, shuffle_streams):
+    augment = dataset_cfg.get("augment", {}) if split == "train" else {}
+    dataset = GEN1TESPECSequenceDataset(
+        root=dataset_cfg["root"],
+        split=split,
+        sensor_hw=dataset_cfg.get("sensor_hw", (240, 304)),
+        stage_duration_ms=dataset_cfg.get("stage_duration_ms", 50.0),
+        sequence_length=dataset_cfg.get("sequence_length", 15),
+        min_events_per_stage=dataset_cfg.get("min_events_per_stage", 64),
+        max_events_per_stage=dataset_cfg.get("max_events_per_stage", 30000),
+        cache_dir=dataset_cfg.get("cache_dir", ".cache/gen1_tespec_indices"),
+        cache_indices=dataset_cfg.get("cache_indices", True),
+        augment=augment,
+        max_open_files=dataset_cfg.get("max_open_files", 8),
     )
-    sampler = (
-        DistributedSampler(dataset, num_replicas=world_size, rank=rank, shuffle=shuffle)
-        if world_size > 1
-        else None
-    )
-    workers = training_config["num_workers"]
-    return DataLoader(
+    sampler = TESPECStreamBatchSampler(
         dataset,
-        batch_size=training_config["micro_batch_size"],
-        sampler=sampler,
-        shuffle=shuffle and sampler is None,
+        int(training_cfg["micro_batch_size"]),
+        rank=rank,
+        world_size=world_size,
+        shuffle_streams=shuffle_streams,
+        seed=int(training_cfg.get("seed", 3407)),
+        drop_last=True,
+    )
+    workers = int(training_cfg.get("num_workers", 0))
+    loader = DataLoader(
+        dataset,
+        batch_sampler=sampler,
         num_workers=workers,
         pin_memory=True,
         persistent_workers=workers > 0,
-        prefetch_factor=training_config["prefetch_factor"] if workers else None,
-        collate_fn=packed_collate,
+        prefetch_factor=int(training_cfg.get("prefetch_factor", 2)) if workers else None,
+        collate_fn=tespec_sequence_collate,
     )
+    return loader, sampler
 
 
-def maximum_future_ratio(training_step, total_steps=400000):
-    first_stage_end = round(total_steps / 30)
-    ramp_end = total_steps // 2
-    if training_step <= first_stage_end:
-        return 0.20
-    if training_step >= ramp_end:
-        return 0.50
-    progress = (training_step - first_stage_end) / (ramp_end - first_stage_end)
-    return 0.20 + 0.30 * progress
-
-
-def split_visible_future(
-    batch,
-    training_step=0,
-    total_steps=400000,
-    visible_drop=None,
-    randomize=True,
-):
-    visible, future, visible_ptr, future_ptr, cut_times = [], [], [0], [0], []
-    maximum_ratio = maximum_future_ratio(training_step, total_steps)
-    for sample_index in range(batch.window_t0.numel()):
-        start = int(batch.event_ptr[sample_index])
-        end = int(batch.event_ptr[sample_index + 1])
-        event_count = end - start
-        if event_count < 4096 + 512:
-            raise ValueError(
-                f"sample has {event_count} events; at least 4608 are required"
-            )
-        sample_events = batch.events[start:end]
-        if randomize:
-            future_ratio = 0.10 + torch.rand((), device=batch.events.device) * (
-                maximum_ratio - 0.10
-            )
-        else:
-            future_ratio = batch.events.new_tensor((0.10 + maximum_ratio) * 0.5)
-        proposed_cut = batch.window_t1[sample_index] - future_ratio * (
-            batch.window_t1[sample_index] - batch.window_t0[sample_index]
-        )
-        visible_count = int(
-            torch.searchsorted(
-                sample_events[:, 2].contiguous(), proposed_cut, right=True
-            )
-        )
-        visible_count = min(max(visible_count, 4096), event_count - 512)
-        visible_events = sample_events[:visible_count]
-        if visible_drop:
-            drop_probability, maximum_drop_ratio = visible_drop
-            if torch.rand((), device=batch.events.device) < drop_probability:
-                drop_ratio = (
-                    torch.rand((), device=batch.events.device) * maximum_drop_ratio
-                )
-                keep_count = max(4096, int(visible_count * (1 - drop_ratio.item())))
-                selected = (
-                    torch.randperm(visible_count, device=batch.events.device)[
-                        :keep_count
-                    ]
-                    .sort()
-                    .values
-                )
-                visible_events = visible_events[selected]
-        visible.append(visible_events)
-        future.append(sample_events[visible_count:])
-        visible_ptr.append(visible_ptr[-1] + len(visible_events))
-        future_ptr.append(future_ptr[-1] + event_count - visible_count)
-        if visible_count in (4096, event_count - 512):
-            left = sample_events[visible_count - 1, 2]
-            right = sample_events[visible_count, 2]
-            proposed_cut = (left + right) * 0.5
-        cut_times.append(proposed_cut)
-    return (
-        torch.cat(visible),
-        torch.tensor(visible_ptr, device=batch.events.device),
-        torch.cat(future),
-        torch.tensor(future_ptr, device=batch.events.device),
-        torch.stack(cut_times),
+def build_model(configuration, backbone_config):
+    settings = backbone_config["model"]
+    return EventSSLModel(
+        embed_dim=settings["embed_dim"],
+        num_heads=settings["num_heads"],
+        layers_per_stage=settings["local_layers_per_stage"],
+        sampling=backbone_config["sampling"],
+        latent_tokens=backbone_config["latent"]["tokens"],
+        dropout=settings.get("dropout", 0.0),
+        stochastic_depth_max=settings.get("stochastic_depth_max", 0.0),
+        decoder_hidden_channels=configuration["ssl"].get("decoder_hidden_channels"),
     )
-
-
-def spatial_mask_for_batch(batch, ssl_config, seed=None):
-    generator = None
-    if seed is not None:
-        generator = torch.Generator(device=batch.events.device).manual_seed(seed)
-    return random_patch_mask(
-        len(batch.sensor_hw),
-        int(batch.sensor_hw[:, 0].max()),
-        int(batch.sensor_hw[:, 1].max()),
-        ssl_config.get("patch_size", 16),
-        ssl_config.get("mask_ratio", 0.5),
-        batch.events.device,
-        generator=generator,
-    )
-
-
-def dynamic_image_sequence_for_visible(
-    visible, visible_ptr, batch, cut_times, ssl_config
-):
-    settings = ssl_config.get("dynamic_image", {})
-    return build_dynamic_image_sequence_targets(
-        visible,
-        visible_ptr,
-        batch.sensor_hw,
-        batch.window_t0,
-        cut_times,
-        frames=ssl_config.get("reconstruction_frames", 10),
-        time_step=settings.get("time_step", 0.005),
-        timestamp_scale=settings.get("timestamp_scale", 1.0e-6),
-        cutoff_frequency=settings.get("cutoff_frequency", 5.0),
-        events_per_frame=settings.get("events_per_frame", 1500.0),
-        max_abs_value=settings.get("max_abs_value", 10.0),
-    )
-
-
-def prepare_spatial_masked_visible(visible, visible_ptr, batch, ssl_config, seed=None):
-    patch_mask = spatial_mask_for_batch(batch, ssl_config, seed=seed)
-    masked_visible, masked_ptr, removed = filter_events_by_spatial_mask(
-        visible,
-        visible_ptr,
-        patch_mask,
-        ssl_config.get("patch_size", 16),
-    )
-    return masked_visible, masked_ptr, patch_mask, removed
-
-
-def loss_for_batch(
-    output,
-    batch,
-    future_events,
-    future_ptr,
-    cut_times,
-    criterion,
-    image_targets,
-    ssl_config=None,
-    training_step=0,
-):
-    ssl_config = ssl_config or {}
-    voxel_targets = build_future_voxel_targets(
-        future_events,
-        future_ptr,
-        cut_times,
-        batch.window_t1,
-        batch.sensor_hw,
-        voxel_size=ssl_config.get("voxel_px", 16),
-        time_bins=ssl_config.get("future_bins", 8),
-    )
-    time_weight = ssl_config.get("time_weight", 1.0)
-    loss, terms = criterion(
-        output["voxel_predictions"],
-        voxel_targets,
-        output["image_predictions"],
-        image_targets,
-        output["image_mask"],
-        patch_size=ssl_config.get("patch_size", 16),
-        time_weight=time_weight,
-        spatial_level_settings=ssl_config["spatial_levels"],
-        max_abs_value=ssl_config["dynamic_image"].get("max_abs_value", 10.0),
-        nonzero_threshold=ssl_config.get("nonzero_threshold", 1.0e-6),
-        focal_gamma=ssl_config.get("focal_gamma", 2.0),
-        spatial_to_time_ratio=ssl_config.get("spatial_to_time_ratio", 1.0),
-        spatial_balance_min=ssl_config.get("spatial_balance_min", 0.1),
-        spatial_balance_max=ssl_config.get("spatial_balance_max", 100.0),
-    )
-    regularizers = output["backbone"].regularizers
-    regularizer_weight = (
-        1e-4
-        if training_step >= ssl_config.get("regularizer_start_steps", 66667)
-        else 0.0
-    )
-    loss = loss + regularizer_weight * (
-        regularizers["offset_mag"] + regularizers["kernel_repulsion"]
-    )
-    duration = (batch.window_t1 - batch.window_t0).clamp_min(1)
-    future_ratio = ((batch.window_t1 - cut_times) / duration).mean()
-    terms.update(
-        total=loss.detach(),
-        offset_magnitude=regularizers["offset_mag"].detach(),
-        kernel_repulsion=regularizers["kernel_repulsion"].detach(),
-        regularizer_weight=loss.new_tensor(regularizer_weight),
-        empty_sample_ratio=regularizers["empty_sample_ratio"].detach(),
-        future_ratio=future_ratio.detach(),
-        visible_events=output["backbone"].event_ptr[-1].to(loss.dtype)
-        / len(batch.window_t0),
-        future_events=future_ptr[-1].to(loss.dtype) / len(batch.window_t0),
-    )
-    return loss, terms
-
-
-@torch.no_grad()
-def geometric_feature_metrics(pyramid, target_sequence):
-    """Measure spatial diversity and alignment with target geometry per level."""
-    metrics = {}
-    final_target = target_sequence[:, -1:].float()
-    for level, feature in enumerate(pyramid):
-        prefix = f"geometry/p{2 ** (level + 1)}"
-        value = feature.float()
-        metrics[f"{prefix}_rms"] = value.square().mean().sqrt()
-        metrics[f"{prefix}_spatial_std"] = (
-            value.flatten(2).std(-1, unbiased=False).mean()
-        )
-        tokens = value.permute(0, 2, 3, 1).reshape(-1, value.shape[1])
-        if len(tokens) > 4096:
-            tokens = tokens[:: max(1, len(tokens) // 4096)][:4096]
-        centered = tokens - tokens.mean(0, keepdim=True)
-        covariance = centered.T @ centered / max(1, len(centered) - 1)
-        eigenvalues = torch.linalg.eigvalsh(covariance).clamp_min(0)
-        probabilities = eigenvalues / eigenvalues.sum().clamp_min(1e-12)
-        metrics[f"{prefix}_effective_rank"] = torch.exp(
-            -(probabilities * probabilities.clamp_min(1e-12).log()).sum()
-        )
-
-        target = torch.nn.functional.interpolate(
-            final_target,
-            size=value.shape[-2:],
-            mode="area",
-        )[:, 0]
-        feature_dx = (value[..., :, 1:] - value[..., :, :-1]).square().mean(1).sqrt()
-        feature_dy = (value[..., 1:, :] - value[..., :-1, :]).square().mean(1).sqrt()
-        target_dx = (target[..., :, 1:] - target[..., :, :-1]).abs()
-        target_dy = (target[..., 1:, :] - target[..., :-1, :]).abs()
-        feature_edges = torch.cat((feature_dx.flatten(), feature_dy.flatten()))
-        target_edges = torch.cat((target_dx.flatten(), target_dy.flatten()))
-        feature_edges = feature_edges - feature_edges.mean()
-        target_edges = target_edges - target_edges.mean()
-        metrics[f"{prefix}_edge_correlation"] = (
-            feature_edges * target_edges
-        ).mean() / (
-            feature_edges.square().mean().sqrt() * target_edges.square().mean().sqrt()
-            + 1e-6
-        )
-    return metrics
 
 
 def build_optimizer(model, training):
-    no_decay_names = (
-        "latents",
-        ".empty",
-        ".scale",
-        ".pol.",
-        "mask_token",
-        "level_embedding",
-    )
-    decay, no_decay = [], []
-    for name, parameter in model.named_parameters():
-        if not parameter.requires_grad:
-            continue
-        use_no_decay = (
-            parameter.ndim <= 1
-            or name.endswith(".bias")
-            or any(token in name for token in no_decay_names)
-        )
-        (no_decay if use_no_decay else decay).append(parameter)
-    return torch.optim.AdamW(
-        [
-            {"params": decay, "weight_decay": training["weight_decay"]},
-            {"params": no_decay, "weight_decay": 0.0},
-        ],
-        lr=training["lr"],
-        betas=tuple(training["betas"]),
-        eps=training.get("eps", 1e-8),
+    # TESPEC reports Adam; keep weight decay explicit and zero by default.
+    return torch.optim.Adam(
+        [p for p in model.parameters() if p.requires_grad],
+        lr=float(training["peak_lr"]),
+        betas=tuple(training.get("betas", (0.9, 0.999))),
+        eps=float(training.get("eps", 1e-8)),
+        weight_decay=float(training.get("weight_decay", 0.0)),
     )
 
 
-@torch.no_grad()
-def validate(
-    model,
-    loader,
-    iterator,
-    device,
-    criterion,
-    global_step,
-    writer,
-    batches,
-    ssl_config=None,
-    precision="fp32",
-    total_steps=400000,
-):
-    """Evaluate consecutive validation batches, continuing from the prior call."""
-    model.eval()
-    loss_sum = torch.zeros((), device=device, dtype=torch.float32)
-    sample_count = torch.zeros((), device=device, dtype=torch.float32)
-    term_sums = {}
-    progress = tqdm(total=batches, disable=writer is None, desc="Validation")
-    for batch_index in range(batches):
-        try:
-            batch = next(iterator)
-        except StopIteration:
-            iterator = iter(loader)
-            batch = next(iterator)
-        batch = batch.to(device)
-        visible, visible_ptr, future, future_ptr, cut_times = split_visible_future(
-            batch,
-            training_step=global_step,
-            total_steps=total_steps,
-            randomize=False,
-        )
-        image_targets = dynamic_image_sequence_for_visible(
-            visible, visible_ptr, batch, cut_times, ssl_config or {}
-        )
-        masked_visible, masked_ptr, patch_mask, removed = (
-            prepare_spatial_masked_visible(
-                visible, visible_ptr, batch, ssl_config or {}, seed=global_step
-            )
-        )
-        with training_autocast(device, precision):
-            output = model(
-                masked_visible,
-                masked_ptr,
-                batch.window_t0,
-                cut_times,
-                batch.sensor_hw,
-                patch_mask=patch_mask,
-            )
-            loss, batch_terms = loss_for_batch(
-                output,
-                batch,
-                future,
-                future_ptr,
-                cut_times,
-                criterion,
-                image_targets,
-                ssl_config,
-                global_step,
-            )
-        batch_terms["masked_event_ratio"] = removed.sum().float() / visible_ptr[
-            -1
-        ].clamp_min(1)
-        if "pyramid" in output:
-            batch_terms.update(
-                geometric_feature_metrics(output["pyramid"], image_targets)
-            )
-        batch_size = len(batch.window_t0)
-        loss_sum = loss_sum + loss.detach().float() * batch_size
-        sample_count = sample_count + batch_size
-        for name, value in batch_terms.items():
-            detached = value.detach().float()
-            term_sums[name] = (
-                term_sums.get(name, detached.new_zeros(())) + detached * batch_size
-            )
-        progress.update(1)
-        if batch_index == 0 and writer:
-            display_frames = [
-                0,
-                image_targets.shape[1] // 2,
-                image_targets.shape[1] - 1,
-            ]
-            finest_prediction = torch.nn.functional.interpolate(
-                output["image_predictions"][0]["values"].float(),
-                size=image_targets.shape[-2:],
-                mode="bilinear",
-                align_corners=False,
-            )
-            max_abs = (ssl_config or {})["dynamic_image"].get("max_abs_value", 10.0)
-            prediction_strip = torch.cat(
-                [
-                    (finest_prediction[0, index : index + 1] * 0.5 + 0.5).clamp(0, 1)
-                    for index in display_frames
-                ],
-                dim=-1,
-            )
-            target_strip = torch.cat(
-                [
-                    (image_targets[0, index : index + 1] / max_abs * 0.5 + 0.5).clamp(
-                        0, 1
-                    )
-                    for index in display_frames
-                ],
-                dim=-1,
-            )
-            writer.add_image(
-                "val/dynamic_sequence_prediction", prediction_strip, global_step
-            )
-            writer.add_image("val/dynamic_sequence_target", target_strip, global_step)
-            full_mask = mask_at_resolution(patch_mask, image_targets.shape[-2:])
-            writer.add_image(
-                "val/spatial_mask", full_mask[0, None].float(), global_step
-            )
-    progress.close()
-    if distributed.is_initialized():
-        distributed.all_reduce(loss_sum)
-        distributed.all_reduce(sample_count)
-        for value in term_sums.values():
-            distributed.all_reduce(value)
-    averaged_terms = {
-        name: value / sample_count.clamp_min(1) for name, value in term_sums.items()
-    }
-    model.train()
-    return loss_sum / sample_count.clamp_min(1), averaged_terms, iterator
+def build_scheduler(optimizer, training, total_steps):
+    peak = float(training["peak_lr"])
+    initial = float(training.get("initial_lr", peak / 25.0))
+    final = float(training.get("final_lr", peak / 1000.0))
+    warmup = int(training.get("warmup_steps", 2000))
+
+    def factor(step):
+        if step < warmup:
+            alpha = (step + 1) / max(1, warmup)
+            return (initial + alpha * (peak - initial)) / peak
+        progress = (step - warmup) / max(1, total_steps - warmup)
+        return (peak + progress * (final - peak)) / peak
+
+    return LambdaLR(optimizer, factor)
+
+
+def ensure_tube_mask_has_visible_events(batch, patch_mask, patch_size):
+    """Unmask the minimum number of occupied patches needed by the raw-event encoder."""
+    mask = patch_mask.clone()
+    for sample_index in range(batch.batch_size):
+        for stage in range(batch.sequence_length):
+            start = int(batch.stage_ptrs[stage][sample_index])
+            end = int(batch.stage_ptrs[stage][sample_index + 1])
+            sample = batch.stage_events[stage][start:end]
+            rows = (sample[:, 1].long() // patch_size).clamp_max(mask.shape[1] - 1)
+            cols = (sample[:, 0].long() // patch_size).clamp_max(mask.shape[2] - 1)
+            if bool(mask[sample_index, rows, cols].all()):
+                mask[sample_index, rows[0], cols[0]] = False
+    return mask
+
+
+def tube_mask_for_batch(batch, ssl_cfg, seed=None):
+    generator = None
+    if seed is not None:
+        generator = torch.Generator(device=batch.sensor_hw.device).manual_seed(int(seed))
+    mask = random_patch_mask(
+        batch.batch_size,
+        int(batch.sensor_hw[:, 0].max()),
+        int(batch.sensor_hw[:, 1].max()),
+        int(ssl_cfg.get("patch_size", 32)),
+        float(ssl_cfg.get("mask_ratio", 0.5)),
+        batch.sensor_hw.device,
+        generator=generator,
+    )
+    return ensure_tube_mask_has_visible_events(batch, mask, int(ssl_cfg.get("patch_size", 32)))
+
+
+def mask_stage(events, ptr, patch_mask, patch_size):
+    masked, masked_ptr, removed = filter_events_by_spatial_mask(
+        events, ptr, patch_mask, patch_size
+    )
+    return masked, masked_ptr, removed
+
+
+def reset_carried_state(recurrent_state, dynamic_state, continuation):
+    reset = ~continuation.bool()
+    if recurrent_state is not None:
+        recurrent_state = recurrent_state.detach()
+        if recurrent_state.shape[0] != len(continuation):
+            recurrent_state = None
+    if dynamic_state is not None:
+        dynamic_state = dynamic_state.detach().clone()
+        if dynamic_state.shape[0] != len(continuation):
+            dynamic_state = None
+        elif reset.any():
+            dynamic_state[reset] = 0
+    return recurrent_state, dynamic_state, reset
 
 
 def distributed_mean(value):
-    value = value.detach().clone()
+    value = value.detach().float().clone()
     if distributed.is_initialized():
         distributed.all_reduce(value)
         value /= distributed.get_world_size()
     return value
 
 
-def checkpoint(path, model, optimizer, scheduler, global_step, configuration, device):
+def checkpoint(path, model, optimizer, scheduler, global_step, configuration):
+    if distributed.is_initialized() and distributed.get_rank() != 0:
+        return
     target = model.module if isinstance(model, DistributedDataParallel) else model
-    local_rng = {
-        "python": random.getstate(),
-        "numpy": np.random.get_state(),
-        "torch": torch.get_rng_state(),
-        "cuda": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
-    }
-    if distributed.is_initialized():
-        rank = distributed.get_rank()
-        rng_by_rank = [None] * distributed.get_world_size() if rank == 0 else None
-        distributed.gather_object(local_rng, rng_by_rank, dst=0)
-        if rank != 0:
-            return
-    else:
-        rng_by_rank = [local_rng]
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
         {
             "model": target.state_dict(),
             "optimizer": optimizer.state_dict(),
             "scheduler": scheduler.state_dict(),
-            "global_step": global_step,
-            "rng_by_rank": rng_by_rank,
+            "global_step": int(global_step),
             "configuration": configuration,
         },
         path,
     )
+
+
+def run_sequence(
+    model,
+    batch,
+    criterion,
+    ssl_cfg,
+    training_cfg,
+    recurrent_state,
+    dynamic_state,
+    *,
+    train,
+    profile=False,
+    deterministic_mask_seed=None,
+):
+    recurrent_state, dynamic_state, reset = reset_carried_state(
+        recurrent_state, dynamic_state, batch.continuation
+    )
+    patch_size = int(ssl_cfg.get("patch_size", 32))
+    patch_mask = tube_mask_for_batch(batch, ssl_cfg, seed=deterministic_mask_seed)
+    dynamic_cfg = ssl_cfg["dynamic_image"]
+    stage_duration_us = float(batch.stage_t1[0] - batch.stage_t0[0])
+    tbptt = int(training_cfg.get("tbptt_stages", 1))
+    sequence_loss = batch.stage_events[0].new_zeros((), dtype=torch.float32)
+    term_sums = {}
+    masked_event_sum = batch.stage_events[0].new_zeros((), dtype=torch.float32)
+    event_sum = batch.stage_events[0].new_zeros((), dtype=torch.float32)
+    last_output = None
+    group_loss = None
+
+    for stage in range(batch.sequence_length):
+        full_events = batch.stage_events[stage]
+        full_ptr = batch.stage_ptrs[stage]
+        dynamic_state, target = update_dynamic_image_state(
+            full_events,
+            full_ptr,
+            batch.sensor_hw,
+            dynamic_state,
+            stage_duration_us=stage_duration_us,
+            bin_size_ms=float(dynamic_cfg.get("bin_size_ms", 5.0)),
+            cutoff_frequency=float(dynamic_cfg.get("cutoff_frequency", 5.0)),
+            normalization_factor=float(dynamic_cfg.get("normalization_factor", 5000.0)),
+            contrast_threshold=float(dynamic_cfg.get("contrast_threshold", 1.0)),
+            state_clip=dynamic_cfg.get("state_clip"),
+        )
+        masked_events, masked_ptr, removed = mask_stage(
+            full_events, full_ptr, patch_mask, patch_size
+        )
+        with training_autocast(full_events.device, training_cfg.get("precision", "fp32")):
+            output = model(
+                masked_events,
+                masked_ptr,
+                batch.stage_t0,
+                batch.stage_t1,
+                batch.sensor_hw,
+                patch_mask=patch_mask,
+                recurrent_state=recurrent_state,
+                recurrent_reset=reset if stage == 0 else None,
+                profile=profile and stage == 0,
+            )
+            stage_loss, terms = criterion(output["image_prediction"], target, patch_mask)
+            regularizer_weight = float(ssl_cfg.get("dga_regularizer_weight", 0.0))
+            regs = output["backbone"].regularizers
+            stage_total = stage_loss + regularizer_weight * (
+                regs["offset_mag"] + regs["kernel_repulsion"]
+            )
+            scaled = stage_total / batch.sequence_length
+
+        recurrent_state = output["recurrent_state"]
+        sequence_loss = sequence_loss + stage_total.detach().float() / batch.sequence_length
+        for name, value in terms.items():
+            term_sums[name] = term_sums.get(name, value.new_zeros(())) + value.detach().float() / batch.sequence_length
+        term_sums["offset_magnitude"] = term_sums.get("offset_magnitude", regs["offset_mag"].new_zeros(())) + regs["offset_mag"].detach().float() / batch.sequence_length
+        term_sums["empty_sample_ratio"] = term_sums.get("empty_sample_ratio", regs["empty_sample_ratio"].new_zeros(())) + regs["empty_sample_ratio"].detach().float() / batch.sequence_length
+        masked_event_sum += removed.sum().float()
+        event_sum += full_ptr[-1].float()
+        last_output = output
+
+        if train:
+            group_loss = scaled if group_loss is None else group_loss + scaled
+            boundary = (stage + 1) % tbptt == 0 or stage + 1 == batch.sequence_length
+            if boundary:
+                group_loss.backward()
+                recurrent_state = recurrent_state.detach()
+                group_loss = None
+        else:
+            recurrent_state = recurrent_state.detach()
+        dynamic_state = dynamic_state.detach()
+
+    term_sums["masked_event_ratio"] = masked_event_sum / event_sum.clamp_min(1)
+    term_sums["sequence_loss"] = sequence_loss.detach()
+    return sequence_loss, term_sums, recurrent_state, dynamic_state, last_output, target, patch_mask
+
+
+@torch.no_grad()
+def validate(model, loader, sampler, device, criterion, ssl_cfg, training_cfg, global_step, writer, max_batches):
+    model.eval()
+    sampler.set_epoch(global_step + 10_000_000)
+    recurrent_state = dynamic_state = None
+    losses = []
+    term_totals = {}
+    count = 0
+    last_visual = None
+    for batch_index, batch in enumerate(loader):
+        if batch_index >= max_batches:
+            break
+        batch = batch.to(device)
+        result = run_sequence(
+            model,
+            batch,
+            criterion,
+            ssl_cfg,
+            training_cfg,
+            recurrent_state,
+            dynamic_state,
+            train=False,
+            deterministic_mask_seed=global_step + batch_index,
+        )
+        loss, terms, recurrent_state, dynamic_state, output, target, patch_mask = result
+        losses.append(loss)
+        for name, value in terms.items():
+            term_totals[name] = term_totals.get(name, value.new_zeros(())) + value
+        count += 1
+        if batch_index == 0:
+            last_visual = (output["image_prediction"], target, patch_mask)
+    if count == 0:
+        raise RuntimeError("validation loader produced no batches")
+    mean_loss = distributed_mean(torch.stack(losses).mean())
+    mean_terms = {name: distributed_mean(value / count) for name, value in term_totals.items()}
+    if writer and last_visual is not None:
+        prediction, target, patch_mask = last_visual
+        target_display = dynamic_image_to_display(target[:1])
+        pred_display = (prediction[:1].float().clamp(-3, 3) + 3) / 6
+        writer.add_image("val/tespec_target", target_display[0:1], global_step)
+        writer.add_image("val/tespec_prediction", pred_display[0], global_step)
+        mask_display = torch.nn.functional.interpolate(
+            patch_mask[:1, None].float(), size=target.shape[-2:], mode="nearest"
+        )
+        writer.add_image("val/tube_mask", mask_display[0], global_step)
+    model.train()
+    return mean_loss, mean_terms
 
 
 def main():
@@ -565,17 +381,15 @@ def main():
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--weights", type=Path)
     parser.add_argument("--steps", type=int)
-    arguments = parser.parse_args()
-    configuration = yaml.safe_load(Path(arguments.config).read_text())
-    training = configuration["training"]
-    total_steps = arguments.steps or training["total_steps"]
-    backbone_config = yaml.safe_load(
-        Path(configuration["defaults"]["backbone"]).read_text()
-    )
-    dataset_config = yaml.safe_load(
-        Path(configuration["defaults"]["dataset"]).read_text()
-    )["dataset"]
+    args = parser.parse_args()
+
+    configuration = read_yaml(args.config)
+    backbone_config = read_yaml(configuration["defaults"]["backbone"])
     validate_configuration(configuration, backbone_config)
+    training = configuration["training"]
+    ssl_cfg = configuration["ssl"]
+    total_steps = int(args.steps or training["total_steps"])
+
     local_rank = int(os.getenv("LOCAL_RANK", "0"))
     global_rank = int(os.getenv("RANK", "0"))
     world_size = int(os.getenv("WORLD_SIZE", "1"))
@@ -583,208 +397,138 @@ def main():
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
-    device = torch.device(f"cuda:{local_rank}")
-    torch.cuda.set_device(device)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+        device = torch.device(f"cuda:{local_rank}")
+        torch.cuda.set_device(device)
+    else:
+        device = torch.device("cpu")
     if world_size > 1:
+        if device.type != "cuda":
+            raise RuntimeError("distributed pretraining currently requires CUDA/NCCL")
         distributed.init_process_group("nccl")
-    train_loader = build_loader(
-        dataset_config, "train", training, world_size, global_rank, True
+
+    train_loader, train_sampler = build_loader(
+        configuration["dataset"], training, "train", global_rank, world_size, True
     )
-    validation_loader = build_loader(
-        dataset_config, "val", training, world_size, global_rank, False
+    val_loader, val_sampler = build_loader(
+        configuration["dataset"], training, "val", global_rank, world_size, False
     )
-    settings = backbone_config["model"]
-    model = EventSSLModel(
-        embed_dim=settings["embed_dim"],
-        num_heads=settings["num_heads"],
-        layers_per_stage=settings["local_layers_per_stage"],
-        sampling=backbone_config["sampling"],
-        latent_tokens=backbone_config["latent"]["tokens"],
-        dropout=settings["dropout"],
-        voxel_size=configuration["ssl"]["voxel_px"],
-        future_bins=configuration["ssl"]["future_bins"],
-        patch_size=configuration["ssl"]["patch_size"],
-        temporal_decoder_layers=configuration["ssl"].get("temporal_decoder_layers", 2),
-        stochastic_depth_max=settings.get("stochastic_depth_max", 0.0),
-        reconstruction_frames=configuration["ssl"].get("reconstruction_frames", 10),
-    ).to(device)
-    criterion = SelfSupervisedCriterion().to(device)
-    model = (
-        DistributedDataParallel(model, device_ids=[local_rank])
-        if world_size > 1
-        else model
-    )
+    model = build_model(configuration, backbone_config).to(device)
+    criterion = TESPECMAELoss(int(ssl_cfg.get("patch_size", 32))).to(device)
+    if world_size > 1:
+        model = DistributedDataParallel(model, device_ids=[local_rank], find_unused_parameters=False)
     optimizer = build_optimizer(model, training)
-    warmup_steps = training["warmup_steps"]
-    minimum_lr = training["min_lr"]
-    scheduler = LambdaLR(
-        optimizer,
-        lambda step: (
-            (step + 1) / warmup_steps
-            if step < warmup_steps
-            else minimum_lr / training["lr"]
-            + (1 - minimum_lr / training["lr"])
-            * 0.5
-            * (
-                1
-                + math.cos(
-                    math.pi * (step - warmup_steps) / max(1, total_steps - warmup_steps)
-                )
-            )
-        ),
+    scheduler = build_scheduler(optimizer, training, total_steps)
+
+    run = resolve_run_layout(
+        configuration,
+        task="pretrain",
+        default_name=Path(args.config).stem,
     )
-    output_directory = Path(training["log_dir"])
-    writer = SummaryWriter(output_directory) if global_rank == 0 else None
+    if global_rank == 0:
+        run.write_config(configuration)
+    writer = make_summary_writer(run.tensorboard) if global_rank == 0 else None
+
     global_step = 0
-    if arguments.resume:
-        state = torch.load(arguments.resume, map_location=device, weights_only=False)
+    if args.resume:
+        state = torch.load(args.resume, map_location=device, weights_only=False)
         target = model.module if isinstance(model, DistributedDataParallel) else model
-        target.load_state_dict(state["model"])
+        target.load_state_dict(state["model"], strict=True)
         optimizer.load_state_dict(state["optimizer"])
         scheduler.load_state_dict(state["scheduler"])
-        global_step = state["global_step"]
-        if "rng_by_rank" in state:
-            rng = state["rng_by_rank"][global_rank % len(state["rng_by_rank"])]
-            random.setstate(rng["python"])
-            np.random.set_state(rng["numpy"])
-            torch.set_rng_state(rng["torch"])
-            if rng["cuda"] is not None:
-                torch.cuda.set_rng_state(rng["cuda"], device)
-        else:
-            random.setstate(state["python_rng"])
-            np.random.set_state(state["numpy_rng"])
-            torch.set_rng_state(state["torch_rng"])
-    elif arguments.weights:
-        (
-            model.module if isinstance(model, DistributedDataParallel) else model
-        ).load_state_dict(
-            torch.load(arguments.weights, map_location=device, weights_only=True)
-        )
-    train_cycle = global_step // max(1, len(train_loader))
-    if isinstance(train_loader.sampler, DistributedSampler):
-        train_loader.sampler.set_epoch(train_cycle)
-    train_iterator = iter(train_loader)
-    validation_iterator = iter(validation_loader)
-    validation_batches = min(
-        len(validation_loader),
-        training.get("validation_batches", len(validation_loader)),
-    )
-    progress = tqdm(
-        total=total_steps,
-        initial=global_step,
-        disable=global_rank != 0,
-        desc="Training steps",
-    )
+        global_step = int(state["global_step"])
+        if global_rank == 0:
+            print("resume note: recurrent stream/DynamicImage state restarts at a stream boundary")
+    elif args.weights:
+        state = torch.load(args.weights, map_location=device, weights_only=True)
+        weights = state.get("model", state) if isinstance(state, dict) else state
+        (model.module if isinstance(model, DistributedDataParallel) else model).load_state_dict(weights, strict=True)
+
+    best_validation = float("inf")
+    epoch = 0
+    train_sampler.set_epoch(epoch)
+    iterator = iter(train_loader)
+    recurrent_state = dynamic_state = None
+    progress = tqdm(total=total_steps, initial=global_step, disable=global_rank != 0, desc="TESPEC steps")
+
     while global_step < total_steps:
         try:
-            batch = next(train_iterator)
+            batch = next(iterator)
         except StopIteration:
-            train_cycle += 1
-            if isinstance(train_loader.sampler, DistributedSampler):
-                train_loader.sampler.set_epoch(train_cycle)
-            train_iterator = iter(train_loader)
-            batch = next(train_iterator)
+            epoch += 1
+            train_sampler.set_epoch(epoch)
+            iterator = iter(train_loader)
+            recurrent_state = dynamic_state = None
+            batch = next(iterator)
         batch = batch.to(device)
-        visible, visible_ptr, future, future_ptr, cut_times = split_visible_future(
-            batch,
-            training_step=global_step,
-            total_steps=total_steps,
-            visible_drop=dataset_config.get("augment", {}).get("visible_event_drop"),
-        )
-        profile_enabled = (
-            global_rank == 0 and global_step % training["profile_every_steps"] == 0
-        )
-        image_targets = dynamic_image_sequence_for_visible(
-            visible, visible_ptr, batch, cut_times, configuration["ssl"]
-        )
-        masked_visible, masked_ptr, patch_mask, removed = (
-            prepare_spatial_masked_visible(
-                visible, visible_ptr, batch, configuration["ssl"]
-            )
-        )
-        with training_autocast(device, training.get("precision", "fp32")):
-            output = model(
-                masked_visible,
-                masked_ptr,
-                batch.window_t0,
-                cut_times,
-                batch.sensor_hw,
-                profile=profile_enabled,
-                patch_mask=patch_mask,
-            )
-            loss, terms = loss_for_batch(
-                output,
-                batch,
-                future,
-                future_ptr,
-                cut_times,
-                criterion,
-                image_targets,
-                configuration["ssl"],
-                global_step,
-            )
-        terms["masked_event_ratio"] = removed.sum().float() / visible_ptr[-1].clamp_min(
-            1
-        )
         optimizer.zero_grad(set_to_none=True)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), training["grad_clip"])
+        profile = global_rank == 0 and global_step % int(training.get("profile_every_steps", 1000)) == 0
+        loss, terms, recurrent_state, dynamic_state, output, _, _ = run_sequence(
+            model,
+            batch,
+            criterion,
+            ssl_cfg,
+            training,
+            recurrent_state,
+            dynamic_state,
+            train=True,
+            profile=profile,
+        )
+        torch.nn.utils.clip_grad_norm_(
+            [p for p in model.parameters() if p.requires_grad],
+            float(training.get("grad_clip", 1.0)),
+        )
         optimizer.step()
         scheduler.step()
         global_step += 1
         progress.update(1)
-        if global_step % training["log_every_steps"] == 0:
-            averaged_loss = distributed_mean(loss)
-            averaged_terms = {
-                name: distributed_mean(value) for name, value in terms.items()
-            }
+
+        if global_step % int(training.get("log_every_steps", 50)) == 0:
+            mean_loss = distributed_mean(loss)
             if writer:
-                writer.add_scalar("train/total_loss", averaged_loss.item(), global_step)
+                writer.add_scalar("train/loss", mean_loss.item(), global_step)
                 writer.add_scalar("train/lr", scheduler.get_last_lr()[0], global_step)
-                for name, value in averaged_terms.items():
-                    writer.add_scalar(f"train/{name}", value.item(), global_step)
+                for name, value in terms.items():
+                    writer.add_scalar(f"train/{name}", distributed_mean(value).item(), global_step)
                 for name, milliseconds in output["performance_ms"].items():
-                    writer.add_scalar(
-                        f"performance/{name}_ms", milliseconds, global_step
-                    )
-        if global_step % training["validation_every_steps"] == 0:
-            validation_loss, validation_terms, validation_iterator = validate(
+                    writer.add_scalar(f"performance/{name}_ms", milliseconds, global_step)
+                if device.type == "cuda":
+                    writer.add_scalar("system/max_memory_gb", torch.cuda.max_memory_allocated(device) / 2**30, global_step)
+                    torch.cuda.reset_peak_memory_stats(device)
+
+        validation_every = int(training.get("validation_every_steps", 5000))
+        if global_step % validation_every == 0:
+            val_loss, val_terms = validate(
                 model,
-                validation_loader,
-                validation_iterator,
+                val_loader,
+                val_sampler,
                 device,
                 criterion,
+                ssl_cfg,
+                training,
                 global_step,
                 writer,
-                validation_batches,
-                configuration["ssl"],
-                training.get("precision", "fp32"),
-                total_steps,
+                int(training.get("validation_batches", 16)),
             )
             if writer:
-                writer.add_scalar("val/total_loss", validation_loss.item(), global_step)
-                for name, value in validation_terms.items():
+                writer.add_scalar("val/loss", val_loss.item(), global_step)
+                for name, value in val_terms.items():
                     writer.add_scalar(f"val/{name}", value.item(), global_step)
-        if global_step % training["checkpoint_every_steps"] == 0:
-            checkpoint(
-                output_directory / f"step_{global_step:07d}.ckpt",
-                model,
-                optimizer,
-                scheduler,
-                global_step,
-                configuration,
-                device,
-            )
-            checkpoint(
-                output_directory / "last.ckpt",
-                model,
-                optimizer,
-                scheduler,
-                global_step,
-                configuration,
-                device,
-            )
+            if val_loss.item() < best_validation:
+                best_validation = val_loss.item()
+                checkpoint(run.checkpoints / "best.ckpt", model, optimizer, scheduler, global_step, configuration)
+
+        checkpoint_every = int(training.get("checkpoint_every_steps", 5000))
+        if global_step % checkpoint_every == 0 or global_step == total_steps:
+            checkpoint(run.checkpoints / "last.ckpt", model, optimizer, scheduler, global_step, configuration)
+            milestone_every = int(training.get("milestone_every_steps", 100000))
+            if global_step % milestone_every == 0 or global_step == total_steps:
+                checkpoint(run.checkpoints / f"step_{global_step:07d}.ckpt", model, optimizer, scheduler, global_step, configuration)
+                if global_rank == 0:
+                    prune_step_checkpoints(run.checkpoints, int(training.get("keep_milestones", 4)))
+
+    progress.close()
     if writer:
         writer.close()
     if distributed.is_initialized():

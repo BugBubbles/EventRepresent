@@ -1,65 +1,51 @@
 defaults:
   backbone: configs/backbone_m.yaml
-  dataset: configs/dataset_gen1.yaml
+run:
+  root: runs
+  task: pretrain
+  name: tespec_m
 training:
   seed: 3407
-  micro_batch_size: 8
+  micro_batch_size: 1
   num_workers: 4
   prefetch_factor: 2
-  persistent_workers: true
-  lr: 0.0002
-  betas:
-  - 0.9
-  - 0.95
-  weight_decay: 0.05
   precision: bf16
+  peak_lr: 2.0e-4
+  initial_lr: 8.0e-6
+  final_lr: 2.0e-7
+  betas: [0.9, 0.999]
+  weight_decay: 0.0
   grad_clip: 1.0
   total_steps: 400000
-  log_every_steps: 10
+  warmup_steps: 2000
+  tbptt_stages: 1
+  log_every_steps: 50
   validation_every_steps: 5000
-  validation_batches: 200
+  validation_batches: 16
   checkpoint_every_steps: 5000
-  warmup_steps: 10000
-  min_lr: 1.0e-06
-  profile_every_steps: 100
-  log_dir: runs/pretrain_m_nonzero
+  milestone_every_steps: 100000
+  keep_milestones: 4
+  profile_every_steps: 1000
+dataset:
+  root: /tmp/gen1
+  sensor_hw: [240, 304]
+  stage_duration_ms: 50.0
+  sequence_length: 15
+  min_events_per_stage: 64
+  max_events_per_stage: 16000
+  cache_dir: .cache/gen1_tespec_indices
+  cache_indices: true
+  max_open_files: 8
+  augment:
+    horizontal_flip: 0.5
 ssl:
-  voxel_px: 16
-  future_bins: 8
-  patch_size: 16
-  mask_ratio: 0.35
-  reconstruction_frames: 10
-  spatial_levels:
-  - weight: 1.0
-    pixel_weight: 1.0
-    gradient_weight: 0.75
-    focal_weight: 1.0
-  - weight: 0.75
-    pixel_weight: 1.0
-    gradient_weight: 0.5
-    focal_weight: 1.0
-  - weight: 0.5
-    pixel_weight: 1.0
-    gradient_weight: 0.25
-    focal_weight: 1.0
-  - weight: 0.25
-    pixel_weight: 1.0
-    gradient_weight: 0.0
-    focal_weight: 1.0
+  patch_size: 32
+  mask_ratio: 0.50
+  decoder_hidden_channels: 96
+  dga_regularizer_weight: 0.0
   dynamic_image:
-    mode: long_accumulated
-    time_step: 0.005
-    timestamp_scale: 1.0e-06
+    bin_size_ms: 5.0
     cutoff_frequency: 5.0
-    events_per_frame: 1500.0
-    max_abs_value: 10.0
-    low_percentile: 0.01
-    high_percentile: 0.99
-  temporal_decoder_layers: 2
-  time_weight: 1.0
-  regularizer_start_steps: 66667
-  nonzero_threshold: 1.0e-06
-  focal_gamma: 2.0
-  spatial_to_time_ratio: 1.0
-  spatial_balance_min: 0.1
-  spatial_balance_max: 100.0
+    normalization_factor: 5000.0
+    contrast_threshold: 1.0
+    state_clip: null

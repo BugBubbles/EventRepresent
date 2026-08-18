@@ -64,8 +64,9 @@ def test_multiscale_deleted_event_targets_follow_neck_scale():
     assert target[0, 1, 10, 15] == 1
 
 def test_sinkhorn_assignments_are_normalized_and_balanced():
+    generator = torch.Generator().manual_seed(0)
     assignments = distributed_sinkhorn(
-        torch.randn(4, 16, 16), epsilon=0.05, iterations=50
+        torch.randn(4, 16, 16, generator=generator), epsilon=0.05, iterations=50
     )
     assert torch.allclose(assignments.sum(-1), torch.ones_like(assignments[..., 0]), atol=1e-4)
     assert torch.allclose(

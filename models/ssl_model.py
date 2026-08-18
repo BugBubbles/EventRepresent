@@ -1,21 +1,21 @@
+"""Causal TESPEC-style pretraining wrapper for the raw-event backbone."""
+from __future__ import annotations
+
 import torch
 from torch import nn
+
 from .event_backbone import EventBackbone
 from .pyramid_neck import SpatialPyramidNeck
-from .multiscale_reconstruction import MultiScaleDynamicImageDecoder
-from .temporal_ssl import TemporalSSLDecoder
+from .tespec_decoder import TESPECImageDecoder
 from ops.profiling import PerformanceProfile
 
 
-
-def normalized_bin_centers(count, device):
-    return (torch.arange(count, device=device, dtype=torch.float32) + 0.5) * (
-        2.0 / count
-    ) - 1.0
-
-
 class EventSSLModel(nn.Module):
-    """Pretraining wrapper; encoder receives only the visible prefix supplied by trainer."""
+    """Process exactly one event stage and reconstruct the current intensity state.
+
+    Recurrence is carried by the backbone's global latent tokens.  The trainer
+    feeds stages sequentially and detaches the returned state at TBPTT boundaries.
+    """
 
     def __init__(
         self,
@@ -26,12 +26,8 @@ class EventSSLModel(nn.Module):
         sampling=None,
         latent_tokens=64,
         dropout=0.1,
-        voxel_size=16,
-        future_bins=8,
-        patch_size=16,
-        temporal_decoder_layers=2,
         stochastic_depth_max=0.0,
-        reconstruction_frames=10,
+        decoder_hidden_channels=None,
     ):
         super().__init__()
         self.backbone = backbone or EventBackbone(
@@ -44,85 +40,57 @@ class EventSSLModel(nn.Module):
             stochastic_depth_max=stochastic_depth_max,
         )
         self.neck = SpatialPyramidNeck(dim=embed_dim)
-        self.temporal_decoder = TemporalSSLDecoder(
-            embed_dim,
-            num_heads,
-            layers=temporal_decoder_layers,
-            dropout=dropout,
+        self.spatial_decoder = TESPECImageDecoder(
+            embed_dim, hidden_channels=decoder_hidden_channels
         )
-        self.spatial_decoder = MultiScaleDynamicImageDecoder(
-            embed_dim, reconstruction_frames
-        )
-        self.voxel_size = voxel_size
-        self.future_bins = future_bins
-        self.patch_size = patch_size
 
-    def forward(
+    def forward_stage(
         self,
         events,
         ptr,
         t0,
         t1,
         hw,
+        *,
+        patch_mask,
+        recurrent_state=None,
+        recurrent_reset=None,
         profile=False,
-        run_neck=True,
-        patch_mask=None,
     ):
+        if patch_mask is None:
+            raise ValueError("patch_mask is required for TESPEC pretraining")
         profiler = PerformanceProfile(profile)
         with profiler.scope("backbone/total", events.device):
-            out = self.backbone(events, ptr, t0, t1, hw, profiler)
-        if run_neck:
-            if patch_mask is None:
-                raise ValueError("patch_mask is required when the spatial MAE neck runs")
-            with profiler.scope("neck/total", events.device):
-                pyramid, density, pyramid_masks = self.neck(
-                    out.event_features,
-                    hw,
-                    out.visible_coords_pixel[:, :2],
-                    out.event_ptr,
-                )
-            with profiler.scope("spatial_mae/total", events.device):
-                image_predictions = self.spatial_decoder(pyramid)
-                image_mask = patch_mask
-        else:
-            pyramid, pyramid_masks = [], []
-            density = []
-            image_predictions = None
-            image_mask = None
-        voxel_predictions = []
-        memory = torch.cat(
-            (out.latent_features[-1], out.temporal_features[-1]), dim=1
-        )
-        for batch_index, sensor_shape in enumerate(hw):
-            sensor_height, sensor_width = map(int, sensor_shape)
-            voxel_rows = (
-                sensor_height + self.voxel_size - 1
-            ) // self.voxel_size
-            voxel_columns = (
-                sensor_width + self.voxel_size - 1
-            ) // self.voxel_size
-            coordinates = torch.stack(
-                torch.meshgrid(
-                    normalized_bin_centers(self.future_bins, events.device),
-                    normalized_bin_centers(voxel_rows, events.device),
-                    normalized_bin_centers(voxel_columns, events.device),
-                    indexing="ij",
-                ),
-                -1,
-            ).reshape(1, -1, 3)
-            voxel_predictions.append(
-                self.temporal_decoder(
-                    coordinates,
-                    memory[batch_index : batch_index + 1],
-                )[0]
+            encoded = self.backbone(
+                events,
+                ptr,
+                t0,
+                t1,
+                hw,
+                profiler,
+                recurrent_state=recurrent_state,
+                recurrent_reset=recurrent_reset,
             )
+        with profiler.scope("neck/total", events.device):
+            pyramid, density, pyramid_masks = self.neck(
+                encoded.event_features,
+                hw,
+                encoded.visible_coords_pixel[:, :2],
+                encoded.event_ptr,
+                patch_mask=patch_mask,
+            )
+        output_size = (int(hw[:, 0].max()), int(hw[:, 1].max()))
+        with profiler.scope("tespec_decoder/total", events.device):
+            prediction = self.spatial_decoder(pyramid, output_size)
         return {
-            "backbone": out,
+            "backbone": encoded,
             "pyramid": pyramid,
             "density": density,
             "pyramid_masks": pyramid_masks,
-            "voxel_predictions": torch.stack(voxel_predictions),
-            "image_predictions": image_predictions,
-            "image_mask": image_mask,
+            "image_prediction": prediction,
+            "recurrent_state": encoded.recurrent_state,
             "performance_ms": profiler.milliseconds,
         }
+
+    def forward(self, *args, **kwargs):
+        return self.forward_stage(*args, **kwargs)

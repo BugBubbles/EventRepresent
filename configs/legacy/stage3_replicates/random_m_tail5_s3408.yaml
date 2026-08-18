@@ -1,0 +1,50 @@
+experiment:
+  stage: frozen_encoder_random_dpt
+  name: random_m_tail5_s3408
+pretrained_backbone: null
+backbone_config: configs/backbone_m.yaml
+depth:
+  patch_size: 16
+  freeze_dpt: true
+  dpt_trainable_tail: 5
+  dpt_pretrained: null
+  adapter_hidden_channels: 256
+  encoder_initialization_seed: 20260810
+  adapter_initialization_seed: 20260811
+  dpt_initialization_seed: 20260812
+  pretrained_components: []
+  frozen_backbone: true
+  event_window_ms: 20.0
+  max_events: 30000
+  pretrained_max_events: 30000
+  min_events: 512
+  min_depth: 0.1
+  max_depth: 80.0
+  gradient_weight: 1.0
+dataset:
+  root: /tmp/MVSEC
+  train_sequences:
+  - outdoor_day2
+  val_sequences:
+  - outdoor_day1
+  - outdoor_night1
+  - outdoor_night2
+  - outdoor_night3
+  train_frame_stride: 1
+  val_frame_stride: 1
+training:
+  seed: 3408
+  epochs: 10
+  batch_size: 4
+  num_workers: 4
+  prefetch_factor: 2
+  lr: 0.0001
+  min_lr: 1.0e-06
+  betas:
+  - 0.9
+  - 0.999
+  weight_decay: 0.01
+  grad_clip: 1.0
+  precision: bf16
+  log_dir: stage3_logs/replicates/random_m_tail5_s3408
+  log_interval: 10

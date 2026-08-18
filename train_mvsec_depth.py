@@ -10,8 +10,9 @@ import yaml
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
 from torch.utils.data import DataLoader
-from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
+from utils.tensorboard import make_summary_writer
+from utils import resolve_run_layout
 from data import MVSECDepthDataset, mvsec_depth_collate
 from losses import (
     depth_metric_sums,
@@ -139,7 +140,7 @@ def validate(model, loader, device, configuration, writer, epoch):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--config", default="configs/mvsec_depth.yaml")
+    parser.add_argument("--config", default="configs/mvsec_depth_m.yaml")
     parser.add_argument(
         "--dpt-pretrained",
         default=None,
@@ -207,6 +208,7 @@ def main():
         frame_stride=cfg["dataset"]["train_frame_stride"],
         min_depth=depth_cfg["min_depth"],
         max_depth=depth_cfg["max_depth"],
+        sensor_hw=cfg["dataset"].get("sensor_hw", (260, 346)),
     )
     val_set = MVSECDepthDataset(
         cfg["dataset"]["root"],
@@ -217,6 +219,7 @@ def main():
         frame_stride=cfg["dataset"]["val_frame_stride"],
         min_depth=depth_cfg["min_depth"],
         max_depth=depth_cfg["max_depth"],
+        sensor_hw=cfg["dataset"].get("sensor_hw", (260, 346)),
     )
     train_loader, val_loader = make_loader(train_set, training, True), make_loader(
         val_set, training, False
@@ -230,9 +233,13 @@ def main():
     scheduler = CosineAnnealingLR(
         optimizer, T_max=training["epochs"], eta_min=training["min_lr"]
     )
-    log_dir = Path(training["log_dir"])
-    log_dir.mkdir(parents=True, exist_ok=True)
-    writer = SummaryWriter(log_dir)
+    run = resolve_run_layout(
+        cfg,
+        task="depth",
+        default_name=Path(args.config).stem,
+    )
+    run.write_config(cfg)
+    writer = make_summary_writer(run.tensorboard)
     print(
         f"device={device}; train={len(train_set)} val={len(val_set)}; frozen={sum(p.numel() for p in model.parameters() if p.requires_grad==False)} trainable={sum(p.numel() for p in model.parameters() if p.requires_grad)}"
     )
@@ -288,11 +295,10 @@ def main():
             "configuration": cfg,
             "validation": metrics,
         }
-        torch.save(checkpoint, log_dir / f"epoch_{epoch:03d}.ckpt")
-        torch.save(checkpoint, log_dir / "last.ckpt")
+        torch.save(checkpoint, run.checkpoints / "last.ckpt")
         if metrics["rmse"] < best_rmse:
             best_rmse = metrics["rmse"]
-            torch.save(checkpoint, log_dir / "best.ckpt")
+            torch.save(checkpoint, run.checkpoints / "best.ckpt")
         print(
             "epoch", epoch, {name: round(value, 5) for name, value in metrics.items()}
         )

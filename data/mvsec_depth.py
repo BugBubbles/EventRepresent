@@ -30,9 +30,9 @@ def mvsec_depth_collate(samples: list[dict]) -> MVSECDepthBatch:
     return MVSECDepthBatch(
         events=torch.cat([sample["events"] for sample in samples]),
         event_ptr=torch.cat((torch.zeros(1, dtype=torch.long), event_counts.cumsum(0))),
-        window_t0=torch.zeros(len(samples), dtype=torch.float32),
-        window_t1=torch.full((len(samples),), 20_000.0, dtype=torch.float32),
-        sensor_hw=torch.tensor([MVSEC_HW] * len(samples), dtype=torch.long),
+        window_t0=torch.tensor([sample["t0"] for sample in samples], dtype=torch.float32),
+        window_t1=torch.tensor([sample["t1"] for sample in samples], dtype=torch.float32),
+        sensor_hw=torch.tensor([sample["hw"] for sample in samples], dtype=torch.long),
         depth=torch.stack([sample["depth"] for sample in samples]),
         image=torch.stack([sample["image"] for sample in samples]),
         valid=torch.stack([sample["valid"] for sample in samples]),
@@ -41,17 +41,23 @@ def mvsec_depth_collate(samples: list[dict]) -> MVSECDepthBatch:
 class MVSECDepthDataset(Dataset):
     """Worker-safe reader of raw left DAVIS events and raw LiDAR depth.
 
-    Events cover the 20 ms preceding each depth timestamp. Absolute MVSEC time
-    is converted to a [0, 20000] microsecond local window before the frozen
-    backbone sees it, exactly matching pretraining timestamp units.
+    Events cover the configured interval preceding each depth timestamp. Absolute
+    MVSEC time is converted to a local microsecond window before the backbone.
     """
     def __init__(self, root: str | Path, sequences: Iterable[str], event_window_ms=20.0,
                  max_events=30_000, min_events=512, frame_stride=1,
-                 min_depth=0.1, max_depth=80.0, max_open_files=4):
+                 min_depth=0.1, max_depth=80.0, max_open_files=4,
+                 sensor_hw=MVSEC_HW):
         self.root = Path(root)
         self.event_window_s = float(event_window_ms) / 1000.0
+        self.event_window_us = float(event_window_ms) * 1000.0
+        if self.event_window_s <= 0:
+            raise ValueError("event_window_ms must be positive")
         self.max_events, self.min_events = int(max_events), int(min_events)
         self.min_depth, self.max_depth = float(min_depth), float(max_depth)
+        self.sensor_hw = tuple(map(int, sensor_hw))
+        if len(self.sensor_hw) != 2 or min(self.sensor_hw) <= 1:
+            raise ValueError("sensor_hw must contain positive (H,W)")
         self.max_open_files = int(max_open_files)
         if self.max_events <= 0 or self.min_events <= 0:
             raise ValueError("max_events and min_events must be positive")
@@ -105,7 +111,7 @@ class MVSECDepthDataset(Dataset):
         if len(events) > self.max_events:
             events = events[np.linspace(0, len(events) - 1, self.max_events, dtype=np.int64)]
         events[:, 2] = (events[:, 2] - (end_time - self.event_window_s)) * 1_000_000.0
-        events[:, 2] = np.clip(events[:, 2], 0.0, 20_000.0)
+        events[:, 2] = np.clip(events[:, 2], 0.0, self.event_window_us - 1e-3)
         events[:, 3] = np.where(events[:, 3] > 0, 1.0, -1.0)
         depth = np.asarray(gt["davis/left/depth_image_raw"][frame_index], dtype=np.float32)
         image_timestamps = data["davis/left/image_raw_ts"][:]
@@ -114,6 +120,7 @@ class MVSECDepthDataset(Dataset):
         valid = np.isfinite(depth) & (depth >= self.min_depth) & (depth <= self.max_depth)
         depth = np.nan_to_num(depth, nan=0.0, posinf=0.0, neginf=0.0)
         return {"events": torch.from_numpy(events.astype(np.float32, copy=False).copy()),
+                "t0": 0.0, "t1": self.event_window_us, "hw": self.sensor_hw,
                 "depth": torch.from_numpy(depth)[None], "image": torch.from_numpy(image)[None],
                 "valid": torch.from_numpy(valid)[None]}
 

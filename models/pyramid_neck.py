@@ -44,13 +44,13 @@ class SpatialPyramidNeck(nn.Module):
         self.proj = nn.ModuleList([nn.Linear(dim, dim) for _ in scales])
         self.empty = nn.Parameter(torch.zeros(len(scales), dim))
         self.scale = nn.Parameter(torch.randn(len(scales), dim) * 0.02)
-        self.register_buffer("mask_embedding", torch.zeros(len(scales), dim), persistent=True)
+        self.mask_embedding = nn.Parameter(torch.zeros(len(scales), dim))
         self.density = nn.ModuleList([nn.Conv2d(dim + 1, dim, 1) for _ in scales])
         self.stem = nn.ModuleList([BasicStem(dim) for _ in scales])
         self.fuse = nn.ModuleList([nn.Conv2d(dim, dim, 3, 1, 1) for _ in scales[:-1]])
         self.output_norm = nn.ModuleList([SpatialMapRMSNorm() for _ in scales])
     
-    def forward(self, event_features, hw, coordinates, event_ptr):
+    def forward(self, event_features, hw, coordinates, event_ptr, patch_mask=None):
         raw_features, densities, pyramid_masks = [], [], []
         for level, (scale, projection) in enumerate(zip(self.scales, self.proj)):
             height = max(1, int(torch.ceil(hw[:, 0].float().max() / scale)))
@@ -64,7 +64,19 @@ class SpatialPyramidNeck(nn.Module):
             empty_features = self.empty[level][None, :, None, None] + self.scale[level][None, :, None, None]
             features = confidence * normalized + (1 - confidence) * empty_features
             pyramid_masks.append(torch.zeros(len(hw), height, width, dtype=torch.bool, device=features.device))
-            raw_features.append(self.density[level](torch.cat((features, density.log1p()), 1)))
+            raw = self.density[level](torch.cat((features, density.log1p()), 1))
+            if patch_mask is not None:
+                if patch_mask.ndim != 3 or patch_mask.dtype != torch.bool:
+                    raise ValueError("patch_mask must be a [B,Hg,Wg] bool tensor")
+                level_mask = nn.functional.interpolate(
+                    patch_mask[:, None].float(),
+                    size=(height, width),
+                    mode="nearest",
+                )[:, 0].bool()
+                mask_value = self.mask_embedding[level][None, :, None, None].to(raw.dtype)
+                raw = torch.where(level_mask[:, None], mask_value, raw)
+                pyramid_masks[-1] = level_mask
+            raw_features.append(raw)
             densities.append(density)
         pyramid = [None] * len(self.scales)
         top = None

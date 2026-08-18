@@ -1,22 +1,20 @@
-model: 
-  embed_dim: 64
-  num_local_layers: 4
+model:
+  embed_dim: 96
   num_stages: 4
-  local_layers_per_stage: 1
+  local_layers_per_stage: 2
+  num_local_layers: 8
   num_heads: 8
-  dropout: 0.1
-  
-sampling: 
+  dropout: 0.08
+  stochastic_depth_max: 0.10
+sampling:
   d: 4
-  l: 4
+  l: 8
   base_radius: [0.02, 0.04, 0.08, 0.12]
   delta_radius: [0.03, 0.06, 0.12, 0.20]
   support_radius: [0.06, 0.12, 0.24, 0.40]
   sigma: [0.045, 0.09, 0.18, 0.30]
-
-latent: 
-  tokens: 64
-
-pyramid: 
+latent:
+  tokens: 48
+pyramid:
   scales: [2, 4, 8, 16]
-  channels: 64
+  channels: 96

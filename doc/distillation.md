@@ -1,5 +1,8 @@
 # GEN1 教师–学生时空潜变量自蒸馏
 
+> **状态说明（2026-08-18）**：本文件描述独立的 teacher-student distillation 分支，不是当前 `train_pretrain.py` 的主 TESPEC 预训练协议。开始修改前请先阅读根目录 `record.md` 与 `doc/ssl.md`；文中旧日志路径/旧预训练对照仅用于历史实验。
+
+
 本实现对应 `plan.md` 的最小可行版本。入口为 `train_distill.py`，配置为 `configs/distill_m.yaml`；它与原有的 DynamicImage/未来体素预训练并列，不会复用其像素重建或事件计数损失。
 
 ## 数据流

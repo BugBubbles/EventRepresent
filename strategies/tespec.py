@@ -1,137 +1,90 @@
-"""TESPEC DynamicImage target construction for packed raw events."""
+"""TESPEC reconstruction-target updates for raw packed event stages.
 
+The update follows Eq. (7) from TESPEC: every fixed temporal bin applies one
+global decay factor based on the *number of received events* in that bin, then
+adds the signed event accumulation.  State can be carried between optimizer
+steps so consecutive samples from the same recording form a long pseudo-video.
+"""
 from __future__ import annotations
 
 import torch
 
 
-def build_dynamic_image_targets(
-    events,
-    event_ptr,
-    sensor_shapes,
-    *,
-    time_step=0.005,
-    timestamp_scale=1.0e-6,
-    cutoff_frequency=5.0,
-    events_per_frame=1500.0,
-    max_abs_value=10.0,
-):
-    """Apply TESPEC long-accumulated DynamicImage within each window.
+def reset_dynamic_image_state(state: torch.Tensor | None, sensor_shapes: torch.Tensor, reset_mask: torch.Tensor | None = None):
+    height = int(sensor_shapes[:, 0].max())
+    width = int(sensor_shapes[:, 1].max())
+    batch_size = len(sensor_shapes)
+    if state is None or state.shape != (batch_size, height, width):
+        state = torch.zeros(batch_size, height, width, device=sensor_shapes.device, dtype=torch.float32)
+    else:
+        state = state.detach().clone()
+    if reset_mask is not None:
+        state[reset_mask.bool()] = 0
+    return state
 
-    Raw timestamps are converted with ``timestamp_scale`` and assigned to fixed
-    ``time_step`` bins. Empty bins are skipped because their update is exactly
-    the identity. Batch items are independent: random dataset windows must not
-    share recurrent target state.
+
+def update_dynamic_image_state(
+    events: torch.Tensor,
+    event_ptr: torch.Tensor,
+    sensor_shapes: torch.Tensor,
+    state: torch.Tensor | None,
+    *,
+    stage_duration_us: float,
+    bin_size_ms: float = 5.0,
+    cutoff_frequency: float = 5.0,
+    normalization_factor: float = 5000.0,
+    contrast_threshold: float = 1.0,
+    state_clip: float | None = None,
+):
+    """Advance a TESPEC intensity state by one causal event stage.
+
+    ``events[:,2]`` must be local stage time in microseconds.  The target for a
+    stage is the returned state *after* all events in that stage are integrated.
+    Empty bins are mathematically identity updates because ``n=0``.
     """
-    if time_step <= 0 or timestamp_scale <= 0:
-        raise ValueError("time_step and timestamp_scale must be positive")
-    if events_per_frame <= 0 or max_abs_value <= 0:
-        raise ValueError("events_per_frame and max_abs_value must be positive")
-
-    images = []
-    bin_width = time_step / timestamp_scale
-    for batch_index in range(event_ptr.numel() - 1):
-        start = int(event_ptr[batch_index])
-        end = int(event_ptr[batch_index + 1])
-        sample_events = events[start:end]
-        if not len(sample_events):
-            raise ValueError("DynamicImage target requires at least one event")
-        height, width = map(int, sensor_shapes[batch_index])
-        image_state = events.new_zeros(height * width, dtype=torch.float32)
-        if len(sample_events) > 1 and torch.any(
-            sample_events[1:, 2] < sample_events[:-1, 2]
-        ):
-            raise ValueError("DynamicImage events must be sorted by timestamp")
-        bin_indices = torch.floor(
-            (sample_events[:, 2] - sample_events[0, 2]) / bin_width
-        ).long()
-        _, bin_counts = torch.unique_consecutive(bin_indices, return_counts=True)
-        offset = 0
-        for bin_count in bin_counts.tolist():
-            in_bin = sample_events[offset : offset + bin_count]
-            offset += bin_count
-            signed_events = image_state.new_zeros(height * width)
-            signed_events.index_add_(
-                0,
-                in_bin[:, 1].long() * width + in_bin[:, 0].long(),
-                in_bin[:, 3].float(),
-            )
-            current_event_count = signed_events.abs().sum()
-            beta = torch.exp(
-                -cutoff_frequency
-                * (current_event_count / events_per_frame)
-                * time_step
-            )
-            image_state = (beta * image_state + signed_events).clamp(
-                -max_abs_value, max_abs_value
-            )
-        images.append(image_state.view(height, width))
-    return torch.stack(images)
-
-
-
-def build_dynamic_image_sequence_targets(
-    events,
-    event_ptr,
-    sensor_shapes,
-    window_start_times,
-    window_end_times,
-    *,
-    frames=10,
-    time_step=0.005,
-    timestamp_scale=1.0e-6,
-    cutoff_frequency=5.0,
-    events_per_frame=1500.0,
-    max_abs_value=10.0,
-):
-    """Build TESPEC recurrent DynamicImage snapshots over a visible interval."""
-    if frames <= 0:
-        raise ValueError("frames must be positive")
-    bin_width = time_step / timestamp_scale
-    sequences = []
+    if stage_duration_us <= 0 or bin_size_ms <= 0:
+        raise ValueError("stage duration and bin size must be positive")
+    if cutoff_frequency <= 0 or normalization_factor <= 0 or contrast_threshold <= 0:
+        raise ValueError("TESPEC target parameters must be positive")
+    bin_width_us = float(bin_size_ms) * 1000.0
+    state = reset_dynamic_image_state(state, sensor_shapes)
+    updated = state.clone()
     for batch_index in range(event_ptr.numel() - 1):
         start, end = int(event_ptr[batch_index]), int(event_ptr[batch_index + 1])
         sample = events[start:end]
         if not len(sample):
-            raise ValueError("DynamicImage sequence requires at least one event")
+            continue
+        if torch.any(sample[1:, 2] < sample[:-1, 2]):
+            raise ValueError("TESPEC stage events must be sorted by timestamp")
         height, width = map(int, sensor_shapes[batch_index])
-        state = events.new_zeros(height * width, dtype=torch.float32)
-        boundaries = torch.linspace(
-            float(window_start_times[batch_index]),
-            float(window_end_times[batch_index]),
-            frames + 1,
-            device=events.device,
-            dtype=torch.float32,
-        )[1:]
-        bin_indices = torch.floor((sample[:, 2] - sample[0, 2]) / bin_width).long()
-        _, counts = torch.unique_consecutive(bin_indices, return_counts=True)
-        offset, next_frame, snapshots = 0, 0, []
+        if torch.any(sample[:, 0] < 0) or torch.any(sample[:, 0] >= width) or torch.any(sample[:, 1] < 0) or torch.any(sample[:, 1] >= height):
+            raise ValueError("event coordinate outside sensor bounds")
+        bin_index = torch.floor(sample[:, 2] / bin_width_us).long()
+        max_bin = max(0, int((float(stage_duration_us) - 1e-6) // bin_width_us))
+        bin_index = bin_index.clamp(0, max_bin)
+        unique_bins, counts = torch.unique_consecutive(bin_index, return_counts=True)
+        offset = 0
+        flat = updated[batch_index, :height, :width].reshape(-1)
         for count in counts.tolist():
             in_bin = sample[offset : offset + count]
             offset += count
-            while next_frame < frames and boundaries[next_frame] < in_bin[0, 2]:
-                snapshots.append(state.view(height, width).clone())
-                next_frame += 1
-            signed = state.new_zeros(height * width)
+            # Eq. (7): n is the total number of events in the temporal bin,
+            # not the absolute value of the signed per-pixel accumulation.
+            n = float(count)
+            delta_t_seconds = float(bin_size_ms) / 1000.0
+            beta = torch.exp(flat.new_tensor(-cutoff_frequency * delta_t_seconds * n / normalization_factor))
+            flat.mul_(beta)
+            signed = flat.new_zeros(height * width)
             signed.index_add_(
                 0,
                 in_bin[:, 1].long() * width + in_bin[:, 0].long(),
-                in_bin[:, 3].float(),
+                in_bin[:, 3].float() * float(contrast_threshold),
             )
-            beta = torch.exp(
-                -cutoff_frequency
-                * (signed.abs().sum() / events_per_frame)
-                * time_step
-            )
-            state = (beta * state + signed).clamp(-max_abs_value, max_abs_value)
-            while next_frame < frames and boundaries[next_frame] <= in_bin[-1, 2]:
-                snapshots.append(state.view(height, width).clone())
-                next_frame += 1
-        while next_frame < frames:
-            snapshots.append(state.view(height, width).clone())
-            next_frame += 1
-        sequences.append(torch.stack(snapshots))
-    return torch.stack(sequences)
+            flat.add_(signed)
+            if state_clip is not None:
+                flat.clamp_(-float(state_clip), float(state_clip))
+    return updated, updated.clone()
+
 
 def dynamic_image_to_display(images, low_percentile=0.01, high_percentile=0.99):
     """Percentile-normalize raw DynamicImage states for visualization only."""

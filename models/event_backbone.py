@@ -30,6 +30,7 @@ class BackboneOutput:
     event_ptr: torch.Tensor
     temporal_features: list
     regularizers: dict
+    recurrent_state: torch.Tensor
 
 
 class LocalLayer(nn.Module):
@@ -122,13 +123,25 @@ class EventBackbone(nn.Module):
             result.append(self.pool_proj(torch.stack(z)))
         return torch.stack(result)
 
-    def forward(self, events, event_ptr, window_start_times, window_end_times, sensor_shapes, profiler=None):
+    def forward(self, events, event_ptr, window_start_times, window_end_times, sensor_shapes, profiler=None, recurrent_state=None, recurrent_reset=None):
         coords = self.normalize(events, event_ptr, window_start_times, window_end_times, sensor_shapes).float()
         with (profiler.scope("backbone/kd_build", events.device) if profiler else __import__('contextlib').nullcontext()): tree = build_kd_forest(coords, event_ptr)
         x = self.embed(coords, events[:, 3:4])
-        z = self.latents.to(x.dtype)[None].expand(
+        base_latents = self.latents.to(x.dtype)[None].expand(
             len(window_start_times), -1, -1
         )
+        if recurrent_state is None:
+            z = base_latents
+        else:
+            if recurrent_state.shape != base_latents.shape:
+                raise ValueError(
+                    f"recurrent_state shape {tuple(recurrent_state.shape)} does not match "
+                    f"expected {tuple(base_latents.shape)}"
+                )
+            z = recurrent_state.to(device=x.device, dtype=x.dtype)
+            if recurrent_reset is not None:
+                reset = recurrent_reset.to(device=x.device, dtype=torch.bool).view(-1, 1, 1)
+                z = torch.where(reset, base_latents, z)
         fs = []
         zs = []
         ts = []
@@ -152,4 +165,4 @@ class EventBackbone(nn.Module):
             zs.append(z)
             ts.append(self._pool(x, coords, event_ptr, window_start_times, window_end_times))
         regs = {k: v / (4 * self.layers_per_stage) for k, v in regs.items()}
-        return BackboneOutput(fs, zs, events[:, :3], coords, event_ptr, ts, regs)
+        return BackboneOutput(fs, zs, events[:, :3], coords, event_ptr, ts, regs, zs[-1])

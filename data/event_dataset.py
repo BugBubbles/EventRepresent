@@ -32,15 +32,20 @@ def _dat_header(path: str):
     return data_offset, (os.path.getsize(path) - data_offset) // 8
 
 
-def _relative_timestamps(raw_timestamps):
-    """Unwrap uint32 timestamps and return a precision-safe float32 offset."""
+def _unwrap_timestamps_int64(raw_timestamps):
+    """Unwrap uint32 timestamps into a monotonic int64 timeline."""
     timestamps = np.asarray(raw_timestamps, dtype=np.uint32).astype(np.int64)
     if not len(timestamps):
+        return np.empty(0, dtype=np.int64)
+    wraps = np.concatenate(([0], np.cumsum(np.diff(timestamps) < 0, dtype=np.int64)))
+    return timestamps + wraps * (1 << 32)
+
+
+def _relative_timestamps(raw_timestamps):
+    """Unwrap uint32 timestamps and return a precision-safe float32 offset."""
+    unwrapped = _unwrap_timestamps_int64(raw_timestamps)
+    if not len(unwrapped):
         return np.empty(0, dtype=np.float32)
-    wraps = np.concatenate(
-        ([0], np.cumsum(np.diff(timestamps) < 0, dtype=np.int64))
-    )
-    unwrapped = timestamps + wraps * (1 << 32)
     return (unwrapped - unwrapped[0]).astype(np.float32)
 
 

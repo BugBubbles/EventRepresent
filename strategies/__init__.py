@@ -9,8 +9,8 @@ from .spatial_mae import (
     mask_at_resolution,
 )
 from .tespec import (
-    build_dynamic_image_targets,
-    build_dynamic_image_sequence_targets,
+    reset_dynamic_image_state,
+    update_dynamic_image_state,
     dynamic_image_to_display,
 )
 from .distillation import mask_temporal_bins
@@ -20,10 +20,10 @@ __all__ = [
     "normalized_image_patches",
     "random_patch_mask",
     "standardized_image_to_display",
-    "build_dynamic_image_targets",
-    "build_dynamic_image_sequence_targets",
     "filter_events_by_spatial_mask",
     "mask_at_resolution",
+    "reset_dynamic_image_state",
+    "update_dynamic_image_state",
     "dynamic_image_to_display",
     "mask_temporal_bins",
 ]

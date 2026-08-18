@@ -1,0 +1,37 @@
+pretrained_backbone: runs/distill_m_wo_gamma_beta/last.ckpt
+backbone_config: configs/backbone_m.yaml
+depth:
+  # Strictly compatible with pretrained/dinov2_vitl14_kitti_dpt_head.pth.
+  patch_size: 16
+  freeze_dpt: true
+  dpt_trainable_tail: 5
+  adapter_hidden_channels: 128
+  dpt_pretrained: pretrained/dinov2_vitl14_kitti_dpt_head.pth
+  frozen_backbone: true
+  event_window_ms: 20.0
+  max_events: 30000
+  pretrained_max_events: 30000
+  min_events: 512
+  min_depth: 0.1
+  max_depth: 80.0
+  gradient_weight: 1.0
+dataset:
+  root: /tmp/MVSEC
+  train_sequences: [outdoor_day2]
+  val_sequences: [outdoor_day1, outdoor_night1, outdoor_night2, outdoor_night3]
+  train_frame_stride: 1
+  val_frame_stride: 1
+training:
+  seed: 3407
+  epochs: 20
+  batch_size: 8
+  num_workers: 4
+  prefetch_factor: 2
+  lr: 1.0e-4
+  min_lr: 1.0e-6
+  betas: [0.9, 0.999]
+  weight_decay: 0.01
+  grad_clip: 1.0
+  precision: bf16
+  log_dir: runs/mvsec_depth_adapter_tail5_h128
+  log_interval: 10
