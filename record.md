@@ -2,6 +2,47 @@
 
 > **阅读顺序**：任何后续开发/调试先读本文件，再读 `doc/`。本记录描述的是当前有效实现；旧 stage1/stage2/stage3 配置代表历史实验，不应反向推断当前预训练代码。
 
+## 2026-08-18：KD-tree 查询路径强制化与命名清理
+
+### 1. 运行时邻域查询现在只能走 KD-tree
+
+对 `models/deformable_graph_attention.py` 与 `ops/reference.py` 的调用链重新核对后确认：旧的 `knn_query(...)` 名称容易被误解为独立 KNN/暴力近邻实现；同时 CPU/reference 分支确实保留了 `_brute_knn` fallback。当前实现已改为：
+
+```text
+EventBackbone.normalize
+  -> build_kd_forest(coords, event_ptr)
+  -> KDTree (one tree per 50 ms model stage)
+  -> every DGA layer reuses the same tree
+  -> KDTree.query_neighbors(...)
+  -> CUDA kd_query_kernel tree traversal
+```
+
+DGA 不再接收 points 后自行选择查询实现；若没有显式传入已构建的 `kd_forest` 会直接报错。运行时代码中已删除 `knn_query` 和 `_brute_knn`，因此不存在暴力 pairwise neighbor-search fallback。CPU smoke/reference 也实现为真实 KD-tree build + split-plane-pruned traversal，而不是全点距离排序。
+
+注意：DGA 的结构定义仍要求每个 deformable sampling point 最多返回 `l` 个距离最近、且落在 support radius 内的邻居。这里的“返回若干最近邻”是查询结果定义，不是查询算法；实际搜索算法现在统一为 KD-tree traversal。若改为“radius 内所有点”会改变 DGA 张量形状与模型语义，本轮没有这样修改。
+
+### 2. CUDA binding/kernel 统一为 KD-tree query 命名
+
+CUDA 扩展接口从容易混淆的 `knn`/`kd_knn_*` 改为：
+
+- pybind：`query`；
+- C++ dispatch：`kd_query_cuda`；
+- CUDA kernel：`kd_query_kernel`。
+
+查询内核显式从 `roots[batch]` 开始遍历 `left/right/axis`，优先访问 near child，并仅在分割平面距离满足当前搜索界时压入 far child；因此这是标准 KD-tree branch-and-bound traversal，而不是全量 `cdist/argsort/topk` 搜索。
+
+### 3. 验证
+
+当前交付环境为 CPU-only PyTorch (`torch.cuda.is_available() == False`, `torch.version.cuda is None`)，因此不能在本机编译/运行 CUDA extension，也不能声称已在 4090 实测。已完成：
+
+- `python -m compileall -q .`：通过；
+- `tests/test_smoke.py`：5 passed，包括已知点集 KD-tree 邻居结果、backbone forward/backward、CUDA source dispatch 静态约束、runtime 无 brute/KNN fallback 约束；
+- 其余普通 CPU/reference 测试拆分运行：13 passed；
+- DPT native pyramid：3 passed；
+- 2-process Gloo logging/3-stage training/validation/checkpoint collective smoke 在本轮 KD 修改后曾单独运行通过（1 passed, 13.47 s）；当前容器中将该 multiprocessing 用例与其他 pytest 用例合并运行会出现测试运行器级挂起，因此采用独立进程验证。
+
+服务器 CUDA 最终 smoke 仍应执行 `PYTHONPATH=. python tests/test_cuda_ops.py`，验证 GPU build/query 与 CPU KD-tree reference 的输出一致。
+
 ## 2026-08-18：DDP reducer 修复、索引并发修复与自蒸馏分支移除
 
 ### 1. 服务器多卡报错定位

@@ -1,6 +1,5 @@
 import torch
 from torch import nn
-from ops.reference import knn_query
 
 
 class DGA(nn.Module):
@@ -58,15 +57,16 @@ class DGA(nn.Module):
             normalized_coordinates[:, None] + self.base + learned_offsets
         )
         sampling_ptr = event_ptr * self.d
-        neighbor_indices, _, valid_neighbors = knn_query(
-            normalized_coordinates,
+        if kd_forest is None:
+            raise RuntimeError("DGA requires a pre-built KD-tree; implicit neighbor-search fallback is disabled")
+        neighbor_result = kd_forest.query_neighbors(
             sampling_coordinates.reshape(-1, 3),
-            event_ptr,
             sampling_ptr,
             self.l,
             self.support,
-            kd_forest,
         )
+        neighbor_indices = neighbor_result.index
+        valid_neighbors = neighbor_result.valid
         neighbor_coordinates = normalized_coordinates[neighbor_indices].view(
             event_count, self.d, self.l, 3
         )

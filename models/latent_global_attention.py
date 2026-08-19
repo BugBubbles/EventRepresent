@@ -29,9 +29,17 @@ class GlobalLatentBlock(nn.Module):
     def forward(self, x, z, ptr):
         outs = []
         zs = []
-        for b in range(ptr.numel() - 1):
-            s, e = int(ptr[b]), int(ptr[b + 1])
-            f = x[s:e][None]
+        batch_size = z.shape[0]
+        counts = ptr[1:] - ptr[:-1]
+        sample_index = torch.repeat_interleave(
+            torch.arange(batch_size, device=x.device),
+            counts,
+            output_size=x.shape[0],
+        )
+        for b in range(batch_size):
+            # Boolean packed selection stays on device; unlike int(ptr[b]) this
+            # does not force a CUDA scalar synchronization in every global block.
+            f = x[sample_index == b][None]
             zz = z[b : b + 1]
             a = self.z_to_f(
                 self.ln[0](zz), self.ln[1](f), self.ln[1](f), need_weights=False

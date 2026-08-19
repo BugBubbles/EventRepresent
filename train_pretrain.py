@@ -160,17 +160,33 @@ def build_scheduler(optimizer, training, total_steps):
 
 
 def ensure_tube_mask_has_visible_events(batch, patch_mask, patch_size):
-    """Unmask the minimum number of occupied patches needed by the raw-event encoder."""
+    """Unmask one occupied patch for any stage/sample with zero visible events.
+
+    Packed-pointer inspection is implemented with CUDA tensor indexing rather
+    than ``int(cuda_tensor)`` so the mask preparation path does not serialize
+    the device stream.
+    """
     mask = patch_mask.clone()
-    for sample_index in range(batch.batch_size):
-        for stage in range(batch.sequence_length):
-            start = int(batch.stage_ptrs[stage][sample_index])
-            end = int(batch.stage_ptrs[stage][sample_index + 1])
-            sample = batch.stage_events[stage][start:end]
-            rows = (sample[:, 1].long() // patch_size).clamp_max(mask.shape[1] - 1)
-            cols = (sample[:, 0].long() // patch_size).clamp_max(mask.shape[2] - 1)
-            if bool(mask[sample_index, rows, cols].all()):
-                mask[sample_index, rows[0], cols[0]] = False
+    batch_ids = torch.arange(batch.batch_size, device=mask.device)
+    for stage in range(batch.sequence_length):
+        events = batch.stage_events[stage]
+        ptr = batch.stage_ptrs[stage]
+        counts = ptr[1:] - ptr[:-1]
+        sample_index = torch.repeat_interleave(
+            batch_ids, counts, output_size=events.shape[0]
+        )
+        rows = (events[:, 1].long() // patch_size).clamp_max(mask.shape[1] - 1)
+        cols = (events[:, 0].long() // patch_size).clamp_max(mask.shape[2] - 1)
+        visible = ~mask[sample_index, rows, cols]
+        visible_count = torch.zeros(
+            batch.batch_size, dtype=ptr.dtype, device=ptr.device
+        )
+        visible_count.scatter_add_(0, sample_index, visible.to(ptr.dtype))
+        needs_unmask = visible_count == 0
+        first_event = events[ptr[:-1]]
+        first_rows = (first_event[:, 1].long() // patch_size).clamp_max(mask.shape[1] - 1)
+        first_cols = (first_event[:, 0].long() // patch_size).clamp_max(mask.shape[2] - 1)
+        mask[batch_ids[needs_unmask], first_rows[needs_unmask], first_cols[needs_unmask]] = False
     return mask
 
 
@@ -180,8 +196,8 @@ def tube_mask_for_batch(batch, ssl_cfg, seed=None):
         generator = torch.Generator(device=batch.sensor_hw.device).manual_seed(int(seed))
     mask = random_patch_mask(
         batch.batch_size,
-        int(batch.sensor_hw[:, 0].max()),
-        int(batch.sensor_hw[:, 1].max()),
+        batch.sensor_size[0],
+        batch.sensor_size[1],
         int(ssl_cfg.get("patch_size", 32)),
         float(ssl_cfg.get("mask_ratio", 0.5)),
         batch.sensor_hw.device,
@@ -207,7 +223,9 @@ def reset_carried_state(recurrent_state, dynamic_state, continuation):
         dynamic_state = dynamic_state.detach().clone()
         if dynamic_state.shape[0] != len(continuation):
             dynamic_state = None
-        elif reset.any():
+        else:
+            # Boolean advanced indexing is a no-op when no element resets and
+            # avoids synchronizing a CUDA ``reset.any()`` scalar to Python.
             dynamic_state[reset] = 0
     return recurrent_state, dynamic_state, reset
 
@@ -220,21 +238,33 @@ def distributed_mean(value):
     return value
 
 
-def checkpoint(path, model, optimizer, scheduler, global_step, configuration):
-    if distributed.is_initialized() and distributed.get_rank() != 0:
-        return
-    target = model.module if isinstance(model, DistributedDataParallel) else model
-    path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(
-        {
-            "model": target.state_dict(),
-            "optimizer": optimizer.state_dict(),
-            "scheduler": scheduler.state_dict(),
-            "global_step": int(global_step),
-            "configuration": configuration,
-        },
-        path,
-    )
+def checkpoint(
+    path, model, optimizer, scheduler, global_step, configuration,
+    *, best_validation=float("inf"),
+):
+    """Rank-0 checkpoint followed by an all-rank rendezvous.
+
+    Every rank must call this function for a given checkpoint event. Nonzero
+    ranks wait here instead of entering the next DDP forward while rank 0 is
+    still performing filesystem I/O.
+    """
+    rank = distributed.get_rank() if distributed.is_initialized() else 0
+    if rank == 0:
+        target = model.module if isinstance(model, DistributedDataParallel) else model
+        path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "model": target.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "scheduler": scheduler.state_dict(),
+                "global_step": int(global_step),
+                "best_validation": float(best_validation),
+                "configuration": configuration,
+            },
+            path,
+        )
+    if distributed.is_initialized():
+        distributed.barrier()
 
 
 def run_sequence(
@@ -256,13 +286,14 @@ def run_sequence(
     patch_size = int(ssl_cfg.get("patch_size", 32))
     patch_mask = tube_mask_for_batch(batch, ssl_cfg, seed=deterministic_mask_seed)
     dynamic_cfg = ssl_cfg["dynamic_image"]
-    stage_duration_us = float(batch.stage_t1[0] - batch.stage_t0[0])
+    stage_duration_us = batch.stage_duration_us
     tbptt = int(training_cfg.get("tbptt_stages", 1))
     sequence_loss = batch.stage_events[0].new_zeros((), dtype=torch.float32)
     term_sums = {}
     masked_event_sum = batch.stage_events[0].new_zeros((), dtype=torch.float32)
     event_sum = batch.stage_events[0].new_zeros((), dtype=torch.float32)
     last_output = None
+    profiled_ms = {}
     group_loss = None
 
     for stage in range(batch.sequence_length):
@@ -279,31 +310,56 @@ def run_sequence(
             normalization_factor=float(dynamic_cfg.get("normalization_factor", 5000.0)),
             contrast_threshold=float(dynamic_cfg.get("contrast_threshold", 1.0)),
             state_clip=dynamic_cfg.get("state_clip"),
+            sensor_size=batch.sensor_size,
         )
         masked_events, masked_ptr, removed = mask_stage(
             full_events, full_ptr, patch_mask, patch_size
         )
-        with training_autocast(full_events.device, training_cfg.get("precision", "fp32")):
-            output = model(
-                masked_events,
-                masked_ptr,
-                batch.stage_t0,
-                batch.stage_t1,
-                batch.sensor_hw,
-                patch_mask=patch_mask,
-                recurrent_state=recurrent_state,
-                recurrent_reset=reset if stage == 0 else None,
-                profile=profile and stage == 0,
-            )
-            stage_loss, terms = criterion(output["image_prediction"], target, patch_mask)
-            regularizer_weight = float(ssl_cfg.get("dga_regularizer_weight", 0.0))
-            regs = output["backbone"].regularizers
-            stage_total = stage_loss + regularizer_weight * (
-                regs["offset_mag"] + regs["kernel_repulsion"]
-            )
-            scaled = stage_total / batch.sequence_length
 
-        recurrent_state = output["recurrent_state"]
+        # With the default tbptt_stages=1 every stage performs a separate
+        # backward, but the optimizer only steps once after the whole sequence.
+        # Accumulate the first N-1 stage gradients locally and synchronize only
+        # the final stage. The no_sync context must cover both forward/backward.
+        suppress_ddp_sync = (
+            train
+            and tbptt == 1
+            and isinstance(model, DistributedDataParallel)
+            and stage + 1 < batch.sequence_length
+        )
+        sync_context = model.no_sync() if suppress_ddp_sync else contextlib.nullcontext()
+        with sync_context:
+            with training_autocast(full_events.device, training_cfg.get("precision", "fp32")):
+                output = model(
+                    masked_events,
+                    masked_ptr,
+                    batch.stage_t0,
+                    batch.stage_t1,
+                    batch.sensor_hw,
+                    patch_mask=patch_mask,
+                    recurrent_state=recurrent_state,
+                    recurrent_reset=reset if stage == 0 else None,
+                    profile=profile and stage == 0,
+                    output_hw=batch.sensor_size,
+                )
+                stage_loss, terms = criterion(output["image_prediction"], target, patch_mask)
+                regularizer_weight = float(ssl_cfg.get("dga_regularizer_weight", 0.0))
+                regs = output["backbone"].regularizers
+                stage_total = stage_loss + regularizer_weight * (
+                    regs["offset_mag"] + regs["kernel_repulsion"]
+                )
+                scaled = stage_total / batch.sequence_length
+
+            recurrent_state = output["recurrent_state"]
+            if train:
+                group_loss = scaled if group_loss is None else group_loss + scaled
+                boundary = (stage + 1) % tbptt == 0 or stage + 1 == batch.sequence_length
+                if boundary:
+                    group_loss.backward()
+                    recurrent_state = recurrent_state.detach()
+                    group_loss = None
+            else:
+                recurrent_state = recurrent_state.detach()
+
         sequence_loss = sequence_loss + stage_total.detach().float() / batch.sequence_length
         for name, value in terms.items():
             term_sums[name] = term_sums.get(name, value.new_zeros(())) + value.detach().float() / batch.sequence_length
@@ -311,27 +367,26 @@ def run_sequence(
         term_sums["empty_sample_ratio"] = term_sums.get("empty_sample_ratio", regs["empty_sample_ratio"].new_zeros(())) + regs["empty_sample_ratio"].detach().float() / batch.sequence_length
         masked_event_sum += removed.sum().float()
         event_sum += full_ptr[-1].float()
+        if output["performance_ms"]:
+            profiled_ms.update(output["performance_ms"])
         last_output = output
-
-        if train:
-            group_loss = scaled if group_loss is None else group_loss + scaled
-            boundary = (stage + 1) % tbptt == 0 or stage + 1 == batch.sequence_length
-            if boundary:
-                group_loss.backward()
-                recurrent_state = recurrent_state.detach()
-                group_loss = None
-        else:
-            recurrent_state = recurrent_state.detach()
         dynamic_state = dynamic_state.detach()
 
     term_sums["masked_event_ratio"] = masked_event_sum / event_sum.clamp_min(1)
     term_sums["sequence_loss"] = sequence_loss.detach()
+    if last_output is not None and profiled_ms:
+        last_output = dict(last_output)
+        last_output["performance_ms"] = profiled_ms
     return sequence_loss, term_sums, recurrent_state, dynamic_state, last_output, target, patch_mask
 
 
 @torch.no_grad()
 def validate(model, loader, sampler, device, criterion, ssl_cfg, training_cfg, global_step, writer, max_batches):
     model.eval()
+    # Validation has no backward pass and therefore does not need the DDP
+    # wrapper. Running the underlying module avoids per-stage buffer broadcasts;
+    # only the final validation metrics use collectives.
+    eval_model = model.module if isinstance(model, DistributedDataParallel) else model
     sampler.set_epoch(global_step + 10_000_000)
     recurrent_state = dynamic_state = None
     losses = []
@@ -343,7 +398,7 @@ def validate(model, loader, sampler, device, criterion, ssl_cfg, training_cfg, g
             break
         batch = batch.to(device)
         result = run_sequence(
-            model,
+            eval_model,
             batch,
             criterion,
             ssl_cfg,
@@ -360,10 +415,28 @@ def validate(model, loader, sampler, device, criterion, ssl_cfg, training_cfg, g
         count += 1
         if batch_index == 0:
             last_visual = (output["image_prediction"], target, patch_mask)
-    if count == 0:
+    local_count = torch.tensor(float(count), device=device)
+    global_count = local_count.clone()
+    if distributed.is_initialized():
+        distributed.all_reduce(global_count, op=distributed.ReduceOp.SUM)
+        nonempty = torch.tensor(float(count > 0), device=device)
+        distributed.all_reduce(nonempty, op=distributed.ReduceOp.MIN)
+        if not bool(nonempty.item()):
+            raise RuntimeError("at least one validation rank produced no batches")
+    elif count == 0:
         raise RuntimeError("validation loader produced no batches")
-    mean_loss = distributed_mean(torch.stack(losses).mean())
-    mean_terms = {name: distributed_mean(value / count) for name, value in term_totals.items()}
+
+    loss_sum = torch.stack(losses).sum().detach().float()
+    if distributed.is_initialized():
+        distributed.all_reduce(loss_sum)
+    mean_loss = loss_sum / global_count.clamp_min(1.0)
+
+    mean_terms = {}
+    for name in sorted(term_totals):
+        value = term_totals[name].detach().float().clone()
+        if distributed.is_initialized():
+            distributed.all_reduce(value)
+        mean_terms[name] = value / global_count.clamp_min(1.0)
     if writer and last_visual is not None:
         prediction, target, patch_mask = last_visual
         target_display = dynamic_image_to_display(target[:1])
@@ -457,7 +530,14 @@ def main():
     startup(f"model ready: {trainable_parameters / 1e6:.3f} M trainable parameters")
     criterion = TESPECMAELoss(int(ssl_cfg.get("patch_size", 32))).to(device)
     if world_size > 1:
-        model = DistributedDataParallel(model, device_ids=[local_rank], find_unused_parameters=False)
+        model = DistributedDataParallel(
+            model,
+            device_ids=[local_rank],
+            find_unused_parameters=False,
+            # All registered buffers in this model are static positional/DGA
+            # constants; they do not need a 104-element broadcast every stage.
+            broadcast_buffers=False,
+        )
     optimizer = build_optimizer(model, training)
     scheduler = build_scheduler(optimizer, training, total_steps)
 
@@ -471,6 +551,7 @@ def main():
     writer = make_summary_writer(run.tensorboard) if global_rank == 0 else None
 
     global_step = 0
+    best_validation = float("inf")
     if args.resume:
         state = torch.load(args.resume, map_location=device, weights_only=False)
         target = model.module if isinstance(model, DistributedDataParallel) else model
@@ -478,6 +559,7 @@ def main():
         optimizer.load_state_dict(state["optimizer"])
         scheduler.load_state_dict(state["scheduler"])
         global_step = int(state["global_step"])
+        best_validation = float(state.get("best_validation", float("inf")))
         if global_rank == 0:
             print("resume note: recurrent stream/DynamicImage state restarts at a stream boundary")
     elif args.weights:
@@ -485,7 +567,6 @@ def main():
         weights = state.get("model", state) if isinstance(state, dict) else state
         (model.module if isinstance(model, DistributedDataParallel) else model).load_state_dict(weights, strict=True)
 
-    best_validation = float("inf")
     epoch = 0
     train_sampler.set_epoch(epoch)
     iterator = iter(train_loader)
@@ -529,12 +610,17 @@ def main():
         progress.update(1)
 
         if global_step % int(training.get("log_every_steps", 50)) == 0:
+            # Collective reductions must be executed in exactly the same order
+            # on every rank. TensorBoard itself remains rank-0 only.
             mean_loss = distributed_mean(loss)
+            mean_terms = {
+                name: distributed_mean(terms[name]) for name in sorted(terms)
+            }
             if writer:
                 writer.add_scalar("train/loss", mean_loss.item(), global_step)
                 writer.add_scalar("train/lr", scheduler.get_last_lr()[0], global_step)
-                for name, value in terms.items():
-                    writer.add_scalar(f"train/{name}", distributed_mean(value).item(), global_step)
+                for name, value in mean_terms.items():
+                    writer.add_scalar(f"train/{name}", value.item(), global_step)
                 for name, milliseconds in output["performance_ms"].items():
                     writer.add_scalar(f"performance/{name}_ms", milliseconds, global_step)
                 if device.type == "cuda":
@@ -555,22 +641,34 @@ def main():
                 writer,
                 int(training.get("validation_batches", 16)),
             )
+            current_validation = float(val_loss.item())
             if writer:
-                writer.add_scalar("val/loss", val_loss.item(), global_step)
+                writer.add_scalar("val/loss", current_validation, global_step)
                 for name, value in val_terms.items():
                     writer.add_scalar(f"val/{name}", value.item(), global_step)
-            if val_loss.item() < best_validation:
-                best_validation = val_loss.item()
-                checkpoint(run.checkpoints / "best.ckpt", model, optimizer, scheduler, global_step, configuration)
+            if current_validation < best_validation:
+                best_validation = current_validation
+                checkpoint(
+                    run.checkpoints / "best.ckpt", model, optimizer, scheduler,
+                    global_step, configuration, best_validation=best_validation,
+                )
 
         checkpoint_every = int(training.get("checkpoint_every_steps", 5000))
         if global_step % checkpoint_every == 0 or global_step == total_steps:
-            checkpoint(run.checkpoints / "last.ckpt", model, optimizer, scheduler, global_step, configuration)
+            checkpoint(
+                run.checkpoints / "last.ckpt", model, optimizer, scheduler,
+                global_step, configuration, best_validation=best_validation,
+            )
             milestone_every = int(training.get("milestone_every_steps", 100000))
             if global_step % milestone_every == 0 or global_step == total_steps:
-                checkpoint(run.checkpoints / f"step_{global_step:07d}.ckpt", model, optimizer, scheduler, global_step, configuration)
+                checkpoint(
+                    run.checkpoints / f"step_{global_step:07d}.ckpt", model, optimizer, scheduler,
+                    global_step, configuration, best_validation=best_validation,
+                )
                 if global_rank == 0:
                     prune_step_checkpoints(run.checkpoints, int(training.get("keep_milestones", 4)))
+                if distributed.is_initialized():
+                    distributed.barrier()
 
     progress.close()
     if writer:

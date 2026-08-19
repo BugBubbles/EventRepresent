@@ -9,7 +9,10 @@
 #include <vector>
 
 std::vector<torch::Tensor>
-kd_knn_cuda(torch::Tensor points, torch::Tensor queries,
+kd_build_cuda(torch::Tensor points, torch::Tensor point_ptr);
+
+std::vector<torch::Tensor>
+kd_query_cuda(torch::Tensor points, torch::Tensor queries,
             torch::Tensor query_ptr, torch::Tensor node_point,
             torch::Tensor left, torch::Tensor right, torch::Tensor axis,
             torch::Tensor roots, int64_t k, double radius);
@@ -98,21 +101,10 @@ void validate_point_ptr(const int64_t *ptr, int64_t n, int64_t point_count) {
               "point_ptr[-1] must equal points.size(0)");
 }
 
-} // namespace
-
-std::vector<torch::Tensor> kd_build(torch::Tensor points,
-                                    torch::Tensor point_ptr) {
-  TORCH_CHECK(points.scalar_type() == torch::kFloat32,
-              "points must be float32");
-  TORCH_CHECK(points.dim() == 2 && points.size(1) == 3,
-              "points must have shape [P, 3]");
-  TORCH_CHECK(point_ptr.scalar_type() == torch::kInt64,
-              "point_ptr must be int64");
-  TORCH_CHECK(point_ptr.dim() == 1, "point_ptr must be one-dimensional");
-
-  const auto target_device = points.device();
-  auto points_cpu = points.detach().to(torch::kCPU).contiguous();
-  auto point_ptr_cpu = point_ptr.detach().to(torch::kCPU).contiguous();
+std::vector<torch::Tensor> kd_build_cpu(torch::Tensor points,
+                                        torch::Tensor point_ptr) {
+  auto points_cpu = points.detach().contiguous();
+  auto point_ptr_cpu = point_ptr.detach().contiguous();
 
   const int64_t point_count = points_cpu.size(0);
   const int64_t batch_count = point_ptr_cpu.numel() - 1;
@@ -125,10 +117,8 @@ std::vector<torch::Tensor> kd_build(torch::Tensor points,
                 "points must contain only finite coordinates");
   }
 
-  const auto i64 =
-      torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU);
-  const auto i8 =
-      torch::TensorOptions().dtype(torch::kInt8).device(torch::kCPU);
+  const auto i64 = torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU);
+  const auto i8 = torch::TensorOptions().dtype(torch::kInt8).device(torch::kCPU);
 
   auto node_point = torch::empty({point_count}, i64);
   auto left = torch::full({point_count}, -1, i64);
@@ -155,19 +145,34 @@ std::vector<torch::Tensor> kd_build(torch::Tensor points,
   }
 
   TORCH_CHECK(next_node == point_count, "internal KD-tree build error");
+  return {node_point, left, right, axis, roots};
+}
 
-  if (target_device.is_cpu()) {
-    return {node_point, left, right, axis, roots};
+} // namespace
+
+std::vector<torch::Tensor> kd_build(torch::Tensor points,
+                                    torch::Tensor point_ptr) {
+  TORCH_CHECK(points.scalar_type() == torch::kFloat32,
+              "points must be float32");
+  TORCH_CHECK(points.dim() == 2 && points.size(1) == 3,
+              "points must have shape [P, 3]");
+  TORCH_CHECK(point_ptr.scalar_type() == torch::kInt64,
+              "point_ptr must be int64");
+  TORCH_CHECK(point_ptr.dim() == 1, "point_ptr must be one-dimensional");
+  TORCH_CHECK(point_ptr.numel() >= 2,
+              "point_ptr must have shape [B + 1] with B >= 1");
+  TORCH_CHECK(points.device() == point_ptr.device(),
+              "points and point_ptr must be on the same device");
+
+  if (points.is_cuda()) {
+    return kd_build_cuda(points.contiguous(), point_ptr.contiguous());
   }
-
-  return {node_point.to(target_device), left.to(target_device),
-          right.to(target_device), axis.to(target_device),
-          roots.to(target_device)};
+  return kd_build_cpu(points, point_ptr);
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("build", &kd_build,
-        "Build a batched 3D KD-tree represented entirely by tensors");
-  m.def("knn", &kd_knn_cuda,
-        "Exact radius-bounded batched KD-tree kNN query (CUDA)");
+        "Build a batched 3D KD-tree without changing input device");
+  m.def("query", &kd_query_cuda,
+        "Exact radius-bounded batched KD-tree neighbor query (CUDA)");
 }

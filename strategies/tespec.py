@@ -10,12 +10,26 @@ from __future__ import annotations
 import torch
 
 
-def reset_dynamic_image_state(state: torch.Tensor | None, sensor_shapes: torch.Tensor, reset_mask: torch.Tensor | None = None):
-    height = int(sensor_shapes[:, 0].max())
-    width = int(sensor_shapes[:, 1].max())
-    batch_size = len(sensor_shapes)
+def reset_dynamic_image_state(
+    state: torch.Tensor | None,
+    sensor_shapes: torch.Tensor,
+    reset_mask: torch.Tensor | None = None,
+    sensor_size: tuple[int, int] | None = None,
+):
+    if sensor_size is None:
+        # CPU/reference callers may infer the shape from the tensor values. The
+        # TESPEC training path passes Python metadata from the collate function
+        # so CUDA execution never reads sensor-shape scalars back to the host.
+        height = int(sensor_shapes[:, 0].max())
+        width = int(sensor_shapes[:, 1].max())
+    else:
+        height, width = map(int, sensor_size)
+    batch_size = sensor_shapes.shape[0]
     if state is None or state.shape != (batch_size, height, width):
-        state = torch.zeros(batch_size, height, width, device=sensor_shapes.device, dtype=torch.float32)
+        state = torch.zeros(
+            batch_size, height, width,
+            device=sensor_shapes.device, dtype=torch.float32,
+        )
     else:
         state = state.detach().clone()
     if reset_mask is not None:
@@ -35,54 +49,79 @@ def update_dynamic_image_state(
     normalization_factor: float = 5000.0,
     contrast_threshold: float = 1.0,
     state_clip: float | None = None,
+    sensor_size: tuple[int, int] | None = None,
 ):
-    """Advance a TESPEC intensity state by one causal event stage.
+    """Advance the TESPEC DynamicImage state on the input tensor's device.
 
-    ``events[:,2]`` must be local stage time in microseconds.  The target for a
-    stage is the returned state *after* all events in that stage are integrated.
-    Empty bins are mathematically identity updates because ``n=0``.
+    The sequential temporal-bin recurrence is preserved, but event counting and
+    signed pixel accumulation are vectorized across the packed batch. No event
+    counts or packed pointers are converted to Python values on CUDA.
     """
     if stage_duration_us <= 0 or bin_size_ms <= 0:
         raise ValueError("stage duration and bin size must be positive")
     if cutoff_frequency <= 0 or normalization_factor <= 0 or contrast_threshold <= 0:
         raise ValueError("TESPEC target parameters must be positive")
+
     bin_width_us = float(bin_size_ms) * 1000.0
-    state = reset_dynamic_image_state(state, sensor_shapes)
+    bin_count = max(1, int((float(stage_duration_us) - 1e-6) // bin_width_us) + 1)
+    state = reset_dynamic_image_state(
+        state, sensor_shapes, sensor_size=sensor_size
+    )
     updated = state.clone()
-    for batch_index in range(event_ptr.numel() - 1):
-        start, end = int(event_ptr[batch_index]), int(event_ptr[batch_index + 1])
-        sample = events[start:end]
-        if not len(sample):
-            continue
-        if torch.any(sample[1:, 2] < sample[:-1, 2]):
-            raise ValueError("TESPEC stage events must be sorted by timestamp")
-        height, width = map(int, sensor_shapes[batch_index])
-        if torch.any(sample[:, 0] < 0) or torch.any(sample[:, 0] >= width) or torch.any(sample[:, 1] < 0) or torch.any(sample[:, 1] >= height):
-            raise ValueError("event coordinate outside sensor bounds")
-        bin_index = torch.floor(sample[:, 2] / bin_width_us).long()
-        max_bin = max(0, int((float(stage_duration_us) - 1e-6) // bin_width_us))
-        bin_index = bin_index.clamp(0, max_bin)
-        unique_bins, counts = torch.unique_consecutive(bin_index, return_counts=True)
-        offset = 0
-        flat = updated[batch_index, :height, :width].reshape(-1)
-        for count in counts.tolist():
-            in_bin = sample[offset : offset + count]
-            offset += count
-            # Eq. (7): n is the total number of events in the temporal bin,
-            # not the absolute value of the signed per-pixel accumulation.
-            n = float(count)
-            delta_t_seconds = float(bin_size_ms) / 1000.0
-            beta = torch.exp(flat.new_tensor(-cutoff_frequency * delta_t_seconds * n / normalization_factor))
-            flat.mul_(beta)
-            signed = flat.new_zeros(height * width)
-            signed.index_add_(
-                0,
-                in_bin[:, 1].long() * width + in_bin[:, 0].long(),
-                in_bin[:, 3].float() * float(contrast_threshold),
-            )
-            flat.add_(signed)
-            if state_clip is not None:
-                flat.clamp_(-float(state_clip), float(state_clip))
+    batch_size, height, width = updated.shape
+
+    counts = event_ptr[1:] - event_ptr[:-1]
+    sample_index = torch.repeat_interleave(
+        torch.arange(batch_size, device=events.device),
+        counts,
+        output_size=events.shape[0],
+    )
+
+    if not events.is_cuda:
+        # Preserve strict reference-path diagnostics without synchronizing CUDA.
+        for b in range(batch_size):
+            sample = events[sample_index == b]
+            if len(sample) and bool(torch.any(sample[1:, 2] < sample[:-1, 2])):
+                raise ValueError("TESPEC stage events must be sorted by timestamp")
+            sample_hw = sensor_shapes[b]
+            h, w = int(sample_hw[0]), int(sample_hw[1])
+            if len(sample) and bool(
+                torch.any(sample[:, 0] < 0)
+                or torch.any(sample[:, 0] >= w)
+                or torch.any(sample[:, 1] < 0)
+                or torch.any(sample[:, 1] >= h)
+            ):
+                raise ValueError("event coordinate outside sensor bounds")
+
+    bin_index = torch.floor(events[:, 2] / bin_width_us).long().clamp(0, bin_count - 1)
+    pixel_index = (
+        sample_index * (height * width)
+        + events[:, 1].long() * width
+        + events[:, 0].long()
+    )
+    flat = updated.reshape(-1)
+    decay_scale = -float(cutoff_frequency) * (float(bin_size_ms) / 1000.0) / float(normalization_factor)
+
+    for temporal_bin in range(bin_count):
+        in_bin = bin_index == temporal_bin
+        per_sample_count = torch.zeros(
+            batch_size, dtype=torch.float32, device=events.device
+        )
+        per_sample_count.scatter_add_(
+            0, sample_index, in_bin.to(torch.float32)
+        )
+        beta = torch.exp(per_sample_count * decay_scale)
+        updated.mul_(beta[:, None, None])
+        flat.index_add_(
+            0,
+            pixel_index[in_bin],
+            events[in_bin, 3].float() * float(contrast_threshold),
+        )
+        if state_clip is not None:
+            has_events = per_sample_count > 0
+            clamped = updated.clamp(-float(state_clip), float(state_clip))
+            updated.copy_(torch.where(has_events[:, None, None], clamped, updated))
+
     return updated, updated.clone()
 
 

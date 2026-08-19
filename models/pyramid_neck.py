@@ -50,11 +50,18 @@ class SpatialPyramidNeck(nn.Module):
         self.fuse = nn.ModuleList([nn.Conv2d(dim, dim, 3, 1, 1) for _ in scales[:-1]])
         self.output_norm = nn.ModuleList([SpatialMapRMSNorm() for _ in scales])
     
-    def forward(self, event_features, hw, coordinates, event_ptr, patch_mask=None):
+    def forward(
+        self, event_features, hw, coordinates, event_ptr, patch_mask=None, output_hw=None
+    ):
         raw_features, densities, pyramid_masks = [], [], []
+        if output_hw is None:
+            # CPU/reference compatibility path. TESPEC pretraining passes the
+            # collate-time Python sensor size to avoid CUDA scalar reads.
+            output_hw = (int(hw[:, 0].max()), int(hw[:, 1].max()))
+        output_height, output_width = map(int, output_hw)
         for level, (scale, projection) in enumerate(zip(self.scales, self.proj)):
-            height = max(1, int(torch.ceil(hw[:, 0].float().max() / scale)))
-            width = max(1, int(torch.ceil(hw[:, 1].float().max() / scale)))
+            height = max(1, (output_height + scale - 1) // scale)
+            width = max(1, (output_width + scale - 1) // scale)
             accumulated, density, _ = forward_splat_bilinear(
                 projection(event_features[level]), coordinates / scale,
                 event_ptr, (height, width),

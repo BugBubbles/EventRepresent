@@ -10,27 +10,32 @@ import torch.nn.functional as functional
 
 
 def filter_events_by_spatial_mask(events, event_ptr, patch_mask, patch_size):
-    """Remove events inside masked image patches and rebuild packed pointers."""
+    """Remove masked events and rebuild packed pointers entirely on-device."""
     if patch_mask.ndim != 3 or patch_mask.dtype != torch.bool:
         raise ValueError("patch_mask must be a [B,Hg,Wg] boolean tensor")
-    kept_samples, new_ptr, removed = [], [0], []
-    for batch_index in range(event_ptr.numel() - 1):
-        start, end = int(event_ptr[batch_index]), int(event_ptr[batch_index + 1])
-        sample = events[start:end]
-        rows = (sample[:, 1].long() // patch_size).clamp_max(patch_mask.shape[1] - 1)
-        columns = (sample[:, 0].long() // patch_size).clamp_max(patch_mask.shape[2] - 1)
-        event_is_masked = patch_mask[batch_index, rows, columns]
-        kept = sample[~event_is_masked]
-        if not len(kept):
-            raise ValueError("spatial mask removed every event from a sample")
-        kept_samples.append(kept)
-        removed.append(event_is_masked.sum())
-        new_ptr.append(new_ptr[-1] + len(kept))
-    return (
-        torch.cat(kept_samples),
-        torch.tensor(new_ptr, device=event_ptr.device, dtype=event_ptr.dtype),
-        torch.stack(removed),
+    batch_size = patch_mask.shape[0]
+    counts = event_ptr[1:] - event_ptr[:-1]
+    sample_index = torch.repeat_interleave(
+        torch.arange(batch_size, device=events.device),
+        counts,
+        output_size=events.shape[0],
     )
+    rows = (events[:, 1].long() // patch_size).clamp_max(patch_mask.shape[1] - 1)
+    columns = (events[:, 0].long() // patch_size).clamp_max(patch_mask.shape[2] - 1)
+    event_is_masked = patch_mask[sample_index, rows, columns]
+    keep = ~event_is_masked
+
+    kept_counts = torch.zeros(batch_size, dtype=event_ptr.dtype, device=event_ptr.device)
+    kept_counts.scatter_add_(0, sample_index, keep.to(event_ptr.dtype))
+    removed = counts - kept_counts
+    new_ptr = torch.cat((event_ptr.new_zeros(1), kept_counts.cumsum(0)))
+
+    # ``ensure_tube_mask_has_visible_events`` guarantees non-empty packed
+    # samples before this function is called. Keep the stronger diagnostic on
+    # CPU reference inputs without introducing a CUDA->host synchronization.
+    if not events.is_cuda and bool((kept_counts == 0).any()):
+        raise ValueError("spatial mask removed every event from a sample")
+    return events[keep], new_ptr, removed
 
 
 def mask_at_resolution(patch_mask, output_size):

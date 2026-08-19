@@ -92,3 +92,17 @@ P16 ─► channel adapter ─► tokens @ (H16,W16)┘
 - L: dim 160, 3 local layers/stage, latent 80, DGA `(d=4,l=8)`。
 
 四个 stage 均输出给 P2/P4/P8/P16，所有 `embed_dim` 均满足当前 GroupNorm/head divisibility 要求。
+
+## 7. CUDA event/KD data path
+
+For CUDA pretraining, once a `TESPECSequenceBatch` is transferred to the GPU,
+coordinate normalization, tube masking/filtering, DynamicImage updates, KD-tree
+build/query, DGA, splatting, decoding and loss/backward remain on-device. The KD
+extension dispatches CUDA points directly to `kd_build_cuda`; it no longer
+stages points or tree tensors through CPU memory. Each 50 ms backbone forward
+builds one packed KD forest and every DGA layer reuses that same forest through
+`KDTree.query_neighbors()`. Runtime brute-force neighbor search and the old
+`knn_query` fallback have been removed. CUDA querying dispatches to
+`kd_query_kernel`, which traverses `roots/left/right/axis` with split-plane
+pruning. Low-frequency TensorBoard scalar extraction and checkpoint filesystem
+I/O remain intentional host boundaries.

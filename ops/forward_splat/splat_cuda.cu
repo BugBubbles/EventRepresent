@@ -1,4 +1,6 @@
+#include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <torch/extension.h>
@@ -73,7 +75,8 @@ std::vector<torch::Tensor> splat_forward_cuda(torch::Tensor f, torch::Tensor xy,
   auto den = torch::zeros({ptr.size(0) - 1, 1, h, w}, opt);
   auto hard =
       torch::zeros({ptr.size(0) - 1, 1, h, w}, f.options().dtype(torch::kInt));
-  sfwd<<<(f.size(0) + 255) / 256, 256>>>(
+  at::cuda::CUDAGuard device_guard(f.device());
+  sfwd<<<(f.size(0) + 255) / 256, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
       f.data_ptr<float>(), xy.data_ptr<float>(), ptr.data_ptr<int64_t>(),
       f.size(0), ptr.size(0) - 1, f.size(1), h, w, sum.data_ptr<float>(),
       den.data_ptr<float>(), hard.data_ptr<int>());
@@ -85,7 +88,8 @@ splat_backward_cuda(torch::Tensor gs, torch::Tensor gd, torch::Tensor f,
                     torch::Tensor xy, torch::Tensor ptr, int64_t h, int64_t w) {
   auto gf = torch::zeros_like(f);
   auto gx = torch::zeros_like(xy);
-  sbwd<<<(f.size(0) + 255) / 256, 256>>>(
+  at::cuda::CUDAGuard device_guard(f.device());
+  sbwd<<<(f.size(0) + 255) / 256, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
       gs.data_ptr<float>(), gd.data_ptr<float>(), f.data_ptr<float>(),
       xy.data_ptr<float>(), ptr.data_ptr<int64_t>(), f.size(0), ptr.size(0) - 1,
       f.size(1), h, w, gf.data_ptr<float>(), gx.data_ptr<float>());

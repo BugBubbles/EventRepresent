@@ -56,6 +56,7 @@ class EventSSLModel(nn.Module):
         recurrent_state=None,
         recurrent_reset=None,
         profile=False,
+        output_hw=None,
     ):
         if patch_mask is None:
             raise ValueError("patch_mask is required for TESPEC pretraining")
@@ -78,8 +79,12 @@ class EventSSLModel(nn.Module):
                 encoded.visible_coords_pixel[:, :2],
                 encoded.event_ptr,
                 patch_mask=patch_mask,
+                output_hw=output_hw,
             )
-        output_size = (int(hw[:, 0].max()), int(hw[:, 1].max()))
+        if output_hw is None:
+            output_size = (int(hw[:, 0].max()), int(hw[:, 1].max()))
+        else:
+            output_size = tuple(map(int, output_hw))
         with profiler.scope("tespec_decoder/total", events.device):
             prediction = self.spatial_decoder(pyramid, output_size)
         return {

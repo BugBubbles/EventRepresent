@@ -1,1 +1,1 @@
-from .reference import build_kd_forest, knn_query, forward_splat_bilinear
+from .reference import KDTree, build_kd_forest, forward_splat_bilinear

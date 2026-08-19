@@ -102,12 +102,28 @@ class EventBackbone(nn.Module):
 
     @staticmethod
     def normalize(events, event_ptr, window_start_times, window_end_times, sensor_shapes):
-        normalized_samples = []
-        for sample_index in range(len(window_start_times)):
-            event_start, event_end = int(event_ptr[sample_index]), int(event_ptr[sample_index + 1]); normalized_coordinates = events[event_start:event_end, :3].clone(); sensor_height, sensor_width = sensor_shapes[sample_index]
-            normalized_coordinates[:, 0] = 2 * normalized_coordinates[:, 0] / (sensor_width - 1) - 1; normalized_coordinates[:, 1] = 2 * normalized_coordinates[:, 1] / (sensor_height - 1) - 1; normalized_coordinates[:, 2] = 2 * (normalized_coordinates[:, 2] - window_start_times[sample_index]) / (window_end_times[sample_index] - window_start_times[sample_index]).clamp_min(1) - 1
-            normalized_samples.append(normalized_coordinates)
-        return torch.cat(normalized_samples)
+        """Normalize packed coordinates without reading CUDA pointers on the host."""
+        batch_size = window_start_times.shape[0]
+        counts = event_ptr[1:] - event_ptr[:-1]
+        sample_index = torch.repeat_interleave(
+            torch.arange(batch_size, device=events.device),
+            counts,
+            output_size=events.shape[0],
+        )
+        normalized_coordinates = events[:, :3].clone()
+        shape = sensor_shapes[sample_index].to(normalized_coordinates.dtype)
+        starts = window_start_times[sample_index].to(normalized_coordinates.dtype)
+        ends = window_end_times[sample_index].to(normalized_coordinates.dtype)
+        normalized_coordinates[:, 0] = (
+            2 * normalized_coordinates[:, 0] / (shape[:, 1] - 1).clamp_min(1) - 1
+        )
+        normalized_coordinates[:, 1] = (
+            2 * normalized_coordinates[:, 1] / (shape[:, 0] - 1).clamp_min(1) - 1
+        )
+        normalized_coordinates[:, 2] = (
+            2 * (normalized_coordinates[:, 2] - starts) / (ends - starts).clamp_min(1) - 1
+        )
+        return normalized_coordinates
 
     def forward(self, events, event_ptr, window_start_times, window_end_times, sensor_shapes, profiler=None, recurrent_state=None, recurrent_reset=None):
         coords = self.normalize(events, event_ptr, window_start_times, window_end_times, sensor_shapes).float()

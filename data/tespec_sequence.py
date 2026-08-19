@@ -25,6 +25,11 @@ class TESPECSequenceBatch:
     sensor_hw: torch.Tensor
     continuation: torch.Tensor
     stream_ids: torch.Tensor
+    # Host metadata mirrors constants already known by the collate function.
+    # Keeping these as Python values avoids CUDA scalar reads for tensor shape
+    # allocation; event data and packed pointers remain device tensors.
+    sensor_size: tuple[int, int]
+    stage_duration_us: float
 
     @property
     def sequence_length(self) -> int:
@@ -33,6 +38,20 @@ class TESPECSequenceBatch:
     @property
     def batch_size(self) -> int:
         return int(self.sensor_hw.shape[0])
+
+    def pin_memory(self):
+        """Make DataLoader(pin_memory=True) effective for this custom batch."""
+        return TESPECSequenceBatch(
+            [x.pin_memory() for x in self.stage_events],
+            [x.pin_memory() for x in self.stage_ptrs],
+            self.stage_t0.pin_memory(),
+            self.stage_t1.pin_memory(),
+            self.sensor_hw.pin_memory(),
+            self.continuation.pin_memory(),
+            self.stream_ids.pin_memory(),
+            self.sensor_size,
+            self.stage_duration_us,
+        )
 
     def to(self, device, non_blocking=True):
         return TESPECSequenceBatch(
@@ -43,6 +62,8 @@ class TESPECSequenceBatch:
             self.sensor_hw.to(device, non_blocking=non_blocking),
             self.continuation.to(device, non_blocking=non_blocking),
             self.stream_ids.to(device, non_blocking=non_blocking),
+            self.sensor_size,
+            self.stage_duration_us,
         )
 
 
@@ -299,4 +320,9 @@ def tespec_sequence_collate(samples: list[dict]) -> TESPECSequenceBatch:
         sensor_hw=torch.tensor([sample["hw"] for sample in samples], dtype=torch.long),
         continuation=torch.tensor([sample["continuation"] for sample in samples], dtype=torch.bool),
         stream_ids=torch.tensor([sample["stream_id"] for sample in samples], dtype=torch.long),
+        sensor_size=(
+            max(int(sample["hw"][0]) for sample in samples),
+            max(int(sample["hw"][1]) for sample in samples),
+        ),
+        stage_duration_us=float(samples[0]["t1"] - samples[0]["t0"]),
     )

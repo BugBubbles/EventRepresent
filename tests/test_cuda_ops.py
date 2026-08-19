@@ -3,7 +3,7 @@
 import sys, time
 import pytest, torch
 
-from ops.reference import KDTree, _brute_knn, forward_splat_bilinear
+from ops.reference import KDTree, forward_splat_bilinear
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA is required"
@@ -20,19 +20,22 @@ def elapsed(fn, cuda=False):
     return z, (time.perf_counter() - t) * 1e3
 
 
-def test_kd_forest_matches_exact_batched_knn():
+def test_cuda_kd_tree_matches_cpu_kd_tree():
     torch.manual_seed(7)
     pc = torch.randn(80, 3)
     qc = torch.randn(32, 3)
     pp = torch.tensor([0, 40, 80])
     qp = torch.tensor([0, 16, 32])
-    exact = _brute_knn(pc, qc, pp, qp, 8, 1.7)
-    native = KDTree(pc.cuda(), pp.cuda()).query(qc.cuda(), qp.cuda(), 8, 1.7)
-    assert torch.equal(native.valid.cpu(), exact.valid)
-    assert torch.equal(native.index.cpu()[exact.valid], exact.index[exact.valid])
+    reference = KDTree(pc, pp).query_neighbors(qc, qp, 8, 1.7)
+    tree = KDTree(pc.cuda(), pp.cuda())
+    assert tree._tree is not None
+    assert all(tensor.is_cuda for tensor in tree._tree)
+    native = tree.query_neighbors(qc.cuda(), qp.cuda(), 8, 1.7)
+    assert torch.equal(native.valid.cpu(), reference.valid)
+    assert torch.equal(native.index.cpu()[reference.valid], reference.index[reference.valid])
     assert torch.allclose(
-        native.distance_squared.cpu()[exact.valid],
-        exact.distance_squared[exact.valid],
+        native.distance_squared.cpu()[reference.valid],
+        reference.distance_squared[reference.valid],
         atol=2e-6,
     )
 
@@ -64,12 +67,13 @@ def run_report():
     qc = torch.randn(128, 3)
     pp = torch.tensor([0, 192, 384])
     qp = torch.tensor([0, 64, 128])
-    exact, cpu_kd = elapsed(lambda: _brute_knn(pc, qc, pp, qp, 8, 1.5))
+    cpu_tree = KDTree(pc, pp)
+    reference, cpu_kd = elapsed(lambda: cpu_tree.query_neighbors(qc, qp, 8, 1.5))
     _, build = elapsed(lambda: KDTree(pc.cuda(), pp.cuda()), True)
     tree = KDTree(pc.cuda(), pp.cuda())
-    native, gpu_kd = elapsed(lambda: tree.query(qc.cuda(), qp.cuda(), 8, 1.5), True)
-    kd_ok = torch.equal(native.valid.cpu(), exact.valid) and torch.equal(
-        native.index.cpu()[exact.valid], exact.index[exact.valid]
+    native, gpu_kd = elapsed(lambda: tree.query_neighbors(qc.cuda(), qp.cuda(), 8, 1.5), True)
+    kd_ok = torch.equal(native.valid.cpu(), reference.valid) and torch.equal(
+        native.index.cpu()[reference.valid], reference.index[reference.valid]
     )
     f = torch.randn(256, 8)
     x = torch.rand(256, 2) * 28 + 0.25
@@ -82,14 +86,14 @@ def run_report():
         torch.allclose(u, v.cpu(), atol=3e-5, rtol=3e-5) for u, v in zip(a[:2], b[:2])
     ) and torch.equal(a[2], b[2].cpu())
     print(
-        f"KD-tree CPU exact {cpu_kd:.3f} ms | CUDA build {build:.3f} ms, query {gpu_kd:.3f} ms | match={kd_ok}"
+        f"KD-tree CPU traversal {cpu_kd:.3f} ms | CUDA build {build:.3f} ms, query {gpu_kd:.3f} ms | match={kd_ok}"
     )
     print(f"Splat CPU reference {cpu_sp:.3f} ms | CUDA {gpu_sp:.3f} ms | match={sp_ok}")
     assert kd_ok and sp_ok
 
 
 if __name__ == "__main__":
-    test_kd_forest_matches_exact_batched_knn()
+    test_cuda_kd_tree_matches_cpu_kd_tree()
     test_splat_cuda_matches_cpu_and_gradients()
     run_report()
     print("PASS")
