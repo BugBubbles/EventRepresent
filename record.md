@@ -387,3 +387,41 @@ CUDA extension 测试在没有 GPU 时会 skip；4090/RTX PRO 6000 的真实峰�
 ## 10. 文献基准说明
 
 TESPEC 依据：Mohammadi, Wu, Gilitschenski, *TESPEC: Temporally-Enhanced Self-Supervised Pretraining for Event Cameras*, ICCV 2025 / arXiv:2508.00913，官方实现 `MhdMohammadi/TESPEC`。论文的 Eq.(7) 明确用整个 temporal bin 的事件数 `n` 控制历史衰减；Temporal MAE 按 stage 顺序喂 recurrent backbone、同一步使用 tube mask、只在 masked normalized patches 做 MSE；Appendix 给出 50 ms、sequence length 15、mask 50%、N=5000、400k、warmup 2000 等实现设置。本工程在这些训练原则上对齐，但仍是 raw-event DGA 架构适配，而非 Swin/ConvLSTM 的逐层复制。
+
+## 2026-08-19：MVSEC 10k-vs-random controlled A/B runner
+
+Added a reproducible downstream comparison for the uploaded 10k TESPEC M
+checkpoint. Four configs under `configs/ablation/` cover full fine-tuning and a
+frozen representation probe, each paired with an otherwise-identical random
+encoder configuration. Explicit encoder/adapter/DPT initialization seeds ensure
+that the encoder source is the intended controlled variable.
+
+`./scripts/run_mvsec_10k_vs_random.sh` now runs the requested pair sequentially,
+evaluates both `best.ckpt` files on the full validation split, and emits JSON/CSV
+metric comparisons. A `--smoke` mode limits epochs/train/validation batches for
+pipeline verification only. `train_mvsec_depth.py` therefore accepts explicit
+epoch/train-batch/validation-batch overrides. `evaluate_mvsec_depth.py` now
+constructs only the architecture and strict-loads the complete depth checkpoint,
+so evaluation no longer depends on the original SSL source checkpoint remaining
+at its historical path.
+
+The user-provided 10k checkpoint is included at
+`pretrained/tespec_m_10k_best.ckpt` and strict-loads into the current M
+`backbone+neck` implementation.
+
+### A/B runner validation status
+
+Validation performed in the current CPU-only container:
+
+- `python -m compileall -q .`: passed;
+- controlled A/B tests (`tests/test_mvsec_ablation.py`): 3 passed;
+- depth/KD/TESPEC/ablation regression subset: 21 passed;
+- runner `--dry-run`: verifies the included checkpoint reports `global_step=10000`
+  and emits the two expected training commands/configs.
+
+The full `pytest -q tests` invocation reaches the repository's existing
+multiprocessing Gloo test and exceeds the container timeout; rerunning that test
+alone also times out in this container session. This is recorded as an
+environment/test-runner limitation rather than a pass. The current environment
+has no CUDA and no MVSEC/KITTI-DPT assets, so the actual end-to-end A/B
+`--smoke` must be run on the user's GPU server before the full experiment.

@@ -24,9 +24,15 @@ def safe_load(path):
 def build_model(checkpoint, device):
     configuration = checkpoint["configuration"]
     depth = configuration["depth"]
+    # The depth checkpoint already contains the complete model state.  Build the
+    # architecture from a deterministic random initialization and then strict-load
+    # the saved state so evaluation does not depend on the original SSL checkpoint
+    # still being present on disk.
     backbone, neck = build_backbone(
-        read_yaml(configuration["backbone_config"]), configuration.get("pretrained_backbone"),
-        depth["frozen_backbone"], pretrained_components=depth.get("pretrained_components", ("backbone", "neck")),
+        read_yaml(configuration["backbone_config"]),
+        None,
+        depth["frozen_backbone"],
+        pretrained_components=(),
         initialization_seed=depth.get("encoder_initialization_seed"),
     )
     model = EventDepthModel(
@@ -73,6 +79,7 @@ def main():
             dataset_cfg["root"], dataset_cfg["val_sequences"], event_window_ms=depth["event_window_ms"],
             max_events=depth["max_events"], min_events=depth["min_events"],
             frame_stride=dataset_cfg["val_frame_stride"], min_depth=depth["min_depth"], max_depth=depth["max_depth"],
+            sensor_hw=dataset_cfg.get("sensor_hw", (260, 346)),
         )
         loader = DataLoader(
             dataset, batch_size=args.batch_size or int(training["batch_size"]), shuffle=False,

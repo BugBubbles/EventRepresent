@@ -75,7 +75,7 @@ def colorize_depth(depth, valid, min_depth, max_depth):
     return color * valid.squeeze(0).cpu().float()
 
 
-def validate(model, loader, device, configuration, writer, epoch):
+def validate(model, loader, device, configuration, writer, epoch, max_batches=None):
     model.eval()
     loss_sum = 0.0
     count = 0
@@ -83,7 +83,9 @@ def validate(model, loader, device, configuration, writer, epoch):
     visualized = False
     depth_cfg = configuration["depth"]
     with torch.no_grad():
-        for batch in tqdm(loader, desc=f"val {epoch}", leave=False):
+        for batch_index, batch in enumerate(tqdm(loader, desc=f"val {epoch}", leave=False)):
+            if max_batches is not None and batch_index >= int(max_batches):
+                break
             batch = batch.to(device)
             with autocast(device, configuration["training"]["precision"]):
                 prediction = model(
@@ -146,8 +148,26 @@ def main():
         default=None,
         help="override the configured KITTI DPT-head checkpoint",
     )
+    parser.add_argument("--epochs", type=int, default=None, help="override training.epochs")
+    parser.add_argument(
+        "--max-train-batches",
+        type=int,
+        default=None,
+        help="limit train batches per epoch (smoke/debug only)",
+    )
+    parser.add_argument(
+        "--max-val-batches",
+        type=int,
+        default=None,
+        help="limit validation batches (smoke/debug only)",
+    )
+    parser.add_argument("--run-name", default=None, help="override run.name")
     args = parser.parse_args()
     cfg = read_yaml(args.config)
+    if args.epochs is not None:
+        cfg["training"]["epochs"] = int(args.epochs)
+    if args.run_name is not None:
+        cfg.setdefault("run", {})["name"] = str(args.run_name)
     training, depth_cfg = cfg["training"], cfg["depth"]
     if not 1 <= int(training["epochs"]) <= 20:
         raise ValueError("training.epochs must be in [1, 20]")
@@ -247,6 +267,8 @@ def main():
     for epoch in range(1, int(training["epochs"]) + 1):
         model.train()
         for batches, batch in enumerate(tqdm(train_loader, desc=f"train {epoch}")):
+            if args.max_train_batches is not None and batches >= int(args.max_train_batches):
+                break
             batch = batch.to(device)
             optimizer.zero_grad(set_to_none=True)
             with autocast(device, training["precision"]):
@@ -285,7 +307,15 @@ def main():
                     terms["depth_gradient_l1"].item(),
                     epoch * len(train_loader) + batches,
                 )
-        metrics = validate(model, val_loader, device, cfg, writer, epoch)
+        metrics = validate(
+            model,
+            val_loader,
+            device,
+            cfg,
+            writer,
+            epoch,
+            max_batches=args.max_val_batches,
+        )
         scheduler.step()
         checkpoint = {
             "epoch": epoch,
