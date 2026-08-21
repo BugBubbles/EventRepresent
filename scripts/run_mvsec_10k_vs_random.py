@@ -3,19 +3,24 @@
 
 The scientific control is deliberately strict: within a protocol, all fields are
 identical except the encoder source (pretrained backbone+neck vs random) and the
-run/metadata names.  The script trains both variants sequentially, evaluates the
-best checkpoints on the complete validation split, and writes JSON/CSV reports.
+run/metadata names.  When both protocols are requested, the four training jobs
+(finetune/probe x pretrained/random) are launched concurrently on four distinct
+GPUs, then the best checkpoints are evaluated on the complete validation split
+and JSON/CSV reports are written.
 """
 from __future__ import annotations
 
 import argparse
 import copy
 import csv
+from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 from typing import Any
 
 import numpy as np
@@ -35,6 +40,26 @@ CONFIGS = {
         REPO_ROOT / "configs/ablation/mvsec_random_probe.yaml",
     ),
 }
+VARIANT_ORDER = ("pretrained_10k", "random")
+
+
+@dataclass
+class ProtocolPlan:
+    protocol: str
+    run_dirs: dict[str, Path]
+    commands: dict[str, list[str]]
+
+
+@dataclass
+class TrainingJob:
+    protocol: str
+    variant: str
+    gpu: str
+    command: list[str]
+
+    @property
+    def label(self) -> str:
+        return f"{self.protocol}/{self.variant}"
 
 
 def read_yaml(path: Path) -> dict[str, Any]:
@@ -160,9 +185,15 @@ def checkpoint_step(path: str | Path) -> int | None:
     return None if step is None else int(step)
 
 
-def run_command(command: list[str]) -> None:
-    print("\n$", " ".join(map(str, command)), flush=True)
-    subprocess.run(command, cwd=REPO_ROOT, check=True)
+def run_command(command: list[str], *, gpu: str | None = None) -> None:
+    env = None
+    gpu_note = ""
+    if gpu is not None:
+        env = os.environ.copy()
+        env["CUDA_VISIBLE_DEVICES"] = gpu
+        gpu_note = f" [GPU {gpu}]"
+    print(f"\n${gpu_note}", " ".join(map(str, command)), flush=True)
+    subprocess.run(command, cwd=REPO_ROOT, check=True, env=env)
 
 
 def train_command(config_path: Path, args: argparse.Namespace) -> list[str]:
@@ -174,6 +205,80 @@ def train_command(config_path: Path, args: argparse.Namespace) -> list[str]:
             "--max-val-batches", str(args.smoke_val_batches),
         ]
     return command
+
+
+def parse_gpu_ids(value: str | None) -> list[str]:
+    """Resolve physical GPU IDs/UUIDs used to isolate child training processes."""
+    raw = value if value is not None else os.environ.get("CUDA_VISIBLE_DEVICES")
+    if raw is None or not raw.strip():
+        gpu_ids = ["0", "1", "2", "3"]
+    else:
+        gpu_ids = [item.strip() for item in raw.split(",") if item.strip()]
+    if not gpu_ids:
+        raise ValueError("no GPU IDs were provided")
+    if len(set(gpu_ids)) != len(gpu_ids):
+        raise ValueError(f"GPU IDs must be distinct, got: {','.join(gpu_ids)}")
+    return gpu_ids
+
+
+def make_training_jobs(plans: list[ProtocolPlan], gpu_ids: list[str]) -> list[TrainingJob]:
+    job_specs = [
+        (plan.protocol, variant, plan.commands[variant])
+        for plan in plans
+        for variant in VARIANT_ORDER
+    ]
+    if len(gpu_ids) < len(job_specs):
+        raise ValueError(
+            f"{len(job_specs)} concurrent training jobs require {len(job_specs)} distinct GPUs, "
+            f"but only {len(gpu_ids)} were provided: {','.join(gpu_ids)}. "
+            "Use --gpus or CUDA_VISIBLE_DEVICES to expose enough GPUs."
+        )
+    return [
+        TrainingJob(protocol=protocol, variant=variant, gpu=gpu_ids[index], command=command)
+        for index, (protocol, variant, command) in enumerate(job_specs)
+    ]
+
+
+def _stop_processes(processes: list[tuple[TrainingJob, subprocess.Popen[Any]]]) -> None:
+    for _job, process in processes:
+        if process.poll() is None:
+            process.terminate()
+    for _job, process in processes:
+        if process.poll() is None:
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+
+def run_training_jobs_parallel(jobs: list[TrainingJob]) -> None:
+    """Launch all training jobs before waiting, with one visible GPU per child."""
+    processes: list[tuple[TrainingJob, subprocess.Popen[Any]]] = []
+    try:
+        for job in jobs:
+            env = os.environ.copy()
+            env["CUDA_VISIBLE_DEVICES"] = job.gpu
+            print(f"LAUNCH [{job.label}] GPU={job.gpu}: {' '.join(job.command)}", flush=True)
+            process = subprocess.Popen(job.command, cwd=REPO_ROOT, env=env)
+            processes.append((job, process))
+
+        active = list(processes)
+        while active:
+            for job, process in list(active):
+                return_code = process.poll()
+                if return_code is None:
+                    continue
+                active.remove((job, process))
+                if return_code != 0:
+                    _stop_processes(active)
+                    raise subprocess.CalledProcessError(return_code, job.command)
+                print(f"DONE   [{job.label}] GPU={job.gpu}", flush=True)
+            if active:
+                time.sleep(0.2)
+    except BaseException:
+        _stop_processes(processes)
+        raise
 
 
 def compare_metrics(pretrained: dict[str, float], random_values: dict[str, float]) -> list[dict[str, float | str]]:
@@ -212,7 +317,7 @@ def print_comparison(protocol: str, rows: list[dict[str, Any]]) -> None:
         )
 
 
-def run_protocol(protocol: str, args: argparse.Namespace, report_root: Path) -> dict[str, Any]:
+def prepare_protocol(protocol: str, args: argparse.Namespace, report_root: Path) -> ProtocolPlan:
     pretrained_path, random_path = CONFIGS[protocol]
     pretrained_cfg = patch_config(
         read_yaml(pretrained_path),
@@ -263,21 +368,22 @@ def run_protocol(protocol: str, args: argparse.Namespace, report_root: Path) -> 
         "pretrained_10k": train_command(generated_pretrained, args),
         "random": train_command(generated_random, args),
     }
-    if args.dry_run:
-        for command in commands.values():
-            print("DRY RUN:", " ".join(command))
-        return {"protocol": protocol, "dry_run": True, "commands": commands}
+    return ProtocolPlan(protocol=protocol, run_dirs=run_dirs, commands=commands)
 
-    if not args.skip_training:
-        run_command(commands["pretrained_10k"])
-        run_command(commands["random"])
 
-    checkpoints = {name: path / "checkpoints" / "best.ckpt" for name, path in run_dirs.items()}
+def evaluate_protocol(
+    plan: ProtocolPlan,
+    args: argparse.Namespace,
+    report_root: Path,
+    *,
+    evaluation_gpu: str | None,
+) -> dict[str, Any]:
+    checkpoints = {name: path / "checkpoints" / "best.ckpt" for name, path in plan.run_dirs.items()}
     for path in checkpoints.values():
         if not path.is_file():
             raise FileNotFoundError(f"missing trained best checkpoint: {path}")
 
-    evaluation_path = report_root / f"{protocol}_evaluation.json"
+    evaluation_path = report_root / f"{plan.protocol}_evaluation.json"
     run_command([
         sys.executable,
         "evaluate_mvsec_depth.py",
@@ -285,49 +391,59 @@ def run_protocol(protocol: str, args: argparse.Namespace, report_root: Path) -> 
         str(checkpoints["random"]),
         "--output",
         str(evaluation_path),
-    ])
+    ], gpu=evaluation_gpu)
     evaluation = json.loads(evaluation_path.read_text())
     pretrained_metrics = evaluation[str(checkpoints["pretrained_10k"])]["global_validation"]
     random_metrics = evaluation[str(checkpoints["random"])]["global_validation"]
     rows = compare_metrics(pretrained_metrics, random_metrics)
-    print_comparison(protocol, rows)
+    print_comparison(plan.protocol, rows)
 
-    csv_path = report_root / f"{protocol}_comparison.csv"
+    if not rows:
+        raise RuntimeError(f"evaluation for {plan.protocol} did not return any comparison metrics")
+    csv_path = report_root / f"{plan.protocol}_comparison.csv"
     with csv_path.open("w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(rows[0].keys()))
         writer.writeheader()
         writer.writerows(rows)
     result = {
-        "protocol": protocol,
+        "protocol": plan.protocol,
         "smoke_only": bool(args.smoke),
         "checkpoints": {name: str(path) for name, path in checkpoints.items()},
         "metrics": {"pretrained_10k": pretrained_metrics, "random": random_metrics},
         "comparison": rows,
     }
-    (report_root / f"{protocol}_comparison.json").write_text(json.dumps(result, indent=2) + "\n")
+    (report_root / f"{plan.protocol}_comparison.json").write_text(json.dumps(result, indent=2) + "\n")
     return result
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--protocol",
         choices=("finetune", "probe", "both"),
-        default="finetune",
-        help="finetune=full downstream A/B; probe=freeze encoder+DPT and train adapter only",
+        default="both",
+        help="both (default) launches all four A/B jobs concurrently; select one protocol for a two-job run",
     )
-    parser.add_argument("--mvsec-root", default=None, help="override dataset.root in both configs")
+    parser.add_argument(
+        "--gpus",
+        default=None,
+        help=(
+            "comma-separated physical GPU IDs/UUIDs. Defaults to the current "
+            "CUDA_VISIBLE_DEVICES list, or 0,1,2,3 when it is unset"
+        ),
+    )
+    parser.add_argument("--mvsec-root", default=None, help="override dataset.root in all configs")
     parser.add_argument("--pretrained-checkpoint", default=None, help="override the included 10k checkpoint")
     parser.add_argument("--dpt-checkpoint", default=None, help="override KITTI DPT-head checkpoint")
     parser.add_argument("--report-dir", default="runs/depth_ablation/comparison_10k_vs_random")
     parser.add_argument("--overwrite", action="store_true", help="delete target A/B run directories first")
     parser.add_argument("--skip-training", action="store_true", help="only evaluate existing best.ckpt files")
-    parser.add_argument("--dry-run", action="store_true", help="validate configs/checkpoints and print commands")
+    parser.add_argument("--dry-run", action="store_true", help="validate configs/checkpoints and print GPU-mapped commands")
     parser.add_argument("--smoke", action="store_true", help="pipeline smoke only; results are not scientific")
     parser.add_argument("--smoke-epochs", type=int, default=1)
     parser.add_argument("--smoke-train-batches", type=int, default=4)
     parser.add_argument("--smoke-val-batches", type=int, default=4)
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def main() -> None:
@@ -338,9 +454,44 @@ def main() -> None:
     report_root.mkdir(parents=True, exist_ok=True)
 
     protocols = ("finetune", "probe") if args.protocol == "both" else (args.protocol,)
-    results = {}
-    for protocol in protocols:
-        results[protocol] = run_protocol(protocol, args, report_root)
+    plans = [prepare_protocol(protocol, args, report_root) for protocol in protocols]
+    gpu_ids = parse_gpu_ids(args.gpus)
+
+    jobs: list[TrainingJob] = []
+    if not args.skip_training:
+        jobs = make_training_jobs(plans, gpu_ids)
+        if args.dry_run:
+            for job in jobs:
+                print(f"DRY RUN [{job.label}] GPU={job.gpu}: {' '.join(job.command)}")
+        else:
+            run_training_jobs_parallel(jobs)
+
+    if args.dry_run:
+        results = {
+            plan.protocol: {
+                "protocol": plan.protocol,
+                "dry_run": True,
+                "commands": plan.commands,
+                "gpu_mapping": {
+                    job.variant: job.gpu
+                    for job in jobs
+                    if job.protocol == plan.protocol
+                },
+            }
+            for plan in plans
+        }
+    else:
+        evaluation_gpu = gpu_ids[0] if gpu_ids else None
+        results = {
+            plan.protocol: evaluate_protocol(
+                plan,
+                args,
+                report_root,
+                evaluation_gpu=evaluation_gpu,
+            )
+            for plan in plans
+        }
+
     (report_root / "summary.json").write_text(json.dumps(results, indent=2) + "\n")
     print(f"\nreports: {report_root}")
     if args.smoke:

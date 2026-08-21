@@ -425,3 +425,58 @@ alone also times out in this container session. This is recorded as an
 environment/test-runner limitation rather than a pass. The current environment
 has no CUDA and no MVSEC/KITTI-DPT assets, so the actual end-to-end A/B
 `--smoke` must be run on the user's GPU server before the full experiment.
+
+## 2026-08-20：MVSEC ablation four-GPU parallel scheduling
+
+`./scripts/run_mvsec_10k_vs_random.sh` has been changed from nested serial
+execution to process-level parallel scheduling. The default `--protocol` is now
+`both`: the finetune/pretrained, finetune/random, probe/pretrained and
+probe/random training commands are prepared and validated first, then all four
+children are launched before waiting. Each child receives a single distinct
+`CUDA_VISIBLE_DEVICES` value, so the existing single-GPU `train_mvsec_depth.py`
+continues to see only `cuda:0` while the four experiments occupy four different
+physical cards.
+
+GPU selection is configurable with `--gpus`; when omitted, the runner preserves
+the caller's `CUDA_VISIBLE_DEVICES` list, or falls back to `0,1,2,3`. Duplicate
+GPU selections and too few GPUs are rejected before training starts. Selecting
+only `finetune` or `probe` still launches that protocol's two A/B branches in
+parallel on the first two selected GPUs. If one training child fails, the runner
+terminates the remaining active children and propagates the non-zero exit.
+Evaluation remains after successful training so report aggregation still reads
+complete `best.ckpt` pairs.
+
+Regression coverage was extended in `tests/test_mvsec_ablation.py` to assert the
+four job/GPU mapping, distinct-GPU validation, the new default protocol, and the
+critical scheduling invariant that all four `Popen` calls happen before the
+runner begins polling any child.
+
+### 2026-08-20 parallel-runner validation status
+
+Validation in the current delivery container:
+
+- `python -m compileall -q .`: passed;
+- parallel-runner regression subset: **5 passed**;
+- four-way real child-process probe: all four processes received distinct
+  `CUDA_VISIBLE_DEVICES=0/1/2/3`, and their one-second execution intervals
+  overlapped for approximately one second, confirming concurrent launch rather
+  than serial waiting;
+- full runner `--dry-run` with temporary validation-only checkpoint placeholders:
+  both protocol configs passed controlled-pair validation, the temporary SSL
+  checkpoint reported `global_step=10000`, and the generated mapping was
+  finetune/pretrained->0, finetune/random->1, probe/pretrained->2,
+  probe/random->3;
+- `EVENT_SSL_DISABLE_CUDA_EXT=1 PYTHONPATH=. pytest -q tests`: **24 passed,
+  2 skipped, 1 failed**. The sole failure is the pre-existing
+  `test_included_10k_checkpoint_matches_current_m_backbone`, because the uploaded
+  source archive contains no `pretrained/` directory and therefore no
+  `pretrained/tespec_m_10k_best.ckpt`. No synthetic/fake model weight is added to
+  the deliverable to conceal that missing external asset.
+
+This container has no CUDA GPU, MVSEC dataset, KITTI DPT checkpoint, or TESPEC
+10k weight file from the original archive. Therefore the actual four-GPU
+`--smoke` training/evaluation cannot be truthfully claimed as executed here.
+The verified portion covers command/config preparation, controlled-variable
+checks, GPU isolation environment assignment, concurrent process scheduling,
+failure-safe launcher logic via regression tests, and all CPU/reference tests
+not blocked by the missing checkpoint asset.
