@@ -48,7 +48,34 @@ runs/pretrain/tespec_m/
 python train_mvsec_depth.py --config configs/mvsec_depth_m.yaml
 ```
 
-当前 DPT event adapter 保留 P2/P4/P8/P16 原生空间尺度，不再把四层压到统一 P16 token grid。
+当前 DPT event adapter 保留 P2/P4/P8/P16 原生空间尺度，不再把四层压到统一 P16 token grid。四层空间特征各自做 channel adaptation，但 global readout 现在共享一个 `1024→128→1024` bottleneck，不再包含四个独立的 `1024→1024` Linear。`depth.adapter_readout_bottleneck_channels` 可调整 bottleneck 宽度，默认 128。
+
+两卡并行完成 pretrained-vs-random 全量微调：
+
+```bash
+./scripts/run_mvsec_bottleneck_finetune.sh \
+  --gpus 0,1 \
+  --mvsec-root /path/to/MVSEC \
+  --pretrained-checkpoint /path/to/step_0010000.ckpt \
+  --dpt-checkpoint /path/to/dinov2_vitl14_kitti_dpt_head.pth
+```
+
+四卡并行完成 finetune/probe × pretrained/random 全套实验：
+
+```bash
+./scripts/run_mvsec_bottleneck_suite.sh --gpus 0,1,2,3 \
+  --mvsec-root /path/to/MVSEC \
+  --pretrained-checkpoint /path/to/step_0010000.ckpt \
+  --dpt-checkpoint /path/to/dinov2_vitl14_kitti_dpt_head.pth
+```
+
+先做一键回归测试：
+
+```bash
+./scripts/test_bottleneck_adapter.sh
+# 如需额外跑预训练 Gloo multiprocessing bookkeeping：
+RUN_DDP_TESTS=1 ./scripts/test_bottleneck_adapter.sh
+```
 
 ## Debug
 
@@ -58,3 +85,18 @@ EVENT_SSL_DISABLE_CUDA_EXT=1 PYTHONPATH=. pytest -q tests
 ```
 
 CUDA/DGA 的最终性能与显存必须在目标 GPU 上额外验证；CPU/reference 测试不等价于 CUDA kernel 验证。
+
+## MVSEC Experiment 2: discriminative LR
+
+完整说明见 `doc/mvsec_experiment2_discriminative_lr.md`。四卡 smoke：
+
+```bash
+python scripts/run_mvsec_experiment2_discriminative_lr.py \
+  --smoke --overwrite --gpus 2,3,4,5 \
+  --mvsec-root /path/to/MVSEC \
+  --pretrained-checkpoint /path/to/tespec_m_10k_best.ckpt \
+  --dpt-checkpoint /path/to/dinov2_vitl14_kitti_dpt_head.pth
+```
+
+正式实验去掉 `--smoke`。runner 会在评估前验证新 checkpoint 必须使用
+`spatial_adapter.readout_bottleneck.*`，防止历史四路 readout checkpoint 混入结果。

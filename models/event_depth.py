@@ -26,13 +26,28 @@ def _seeded_cpu_initialization(seed):
 class DPTSpatialAdapter(nn.Module):
     """Map native P2/P4/P8/P16 maps to DPT's 1024-channel token interface.
 
-    Spatial resolution is preserved.  Each level also emits a learned global
-    readout token so the frozen DPT readout MLP does not have to treat a simple
-    token mean as a surrogate DINOv2 CLS token.
+    Spatial resolution is preserved.  Each level emits one learned global
+    readout token with exactly the same ``[B, 1024]`` interface expected by the
+    native-pyramid DPT path.  The readout transform is deliberately *shared*
+    across all four pyramid levels and uses a low-dimensional bottleneck rather
+    than four independent 1024->1024 projections.  This keeps the adapter a
+    lightweight modality bridge while leaving the DPT parameter layout intact.
     """
 
-    def __init__(self, in_channels=128, out_channels=1024, hidden_channels=256):
+    def __init__(
+        self,
+        in_channels=128,
+        out_channels=1024,
+        hidden_channels=256,
+        readout_bottleneck_channels=128,
+    ):
         super().__init__()
+        hidden_channels = int(hidden_channels)
+        readout_bottleneck_channels = int(readout_bottleneck_channels)
+        if hidden_channels <= 0 or hidden_channels % 32:
+            raise ValueError("hidden_channels must be a positive multiple of 32")
+        if readout_bottleneck_channels <= 0:
+            raise ValueError("readout_bottleneck_channels must be positive")
         self.layers = nn.ModuleList(
             [
                 nn.Sequential(
@@ -44,6 +59,54 @@ class DPTSpatialAdapter(nn.Module):
                 for _ in range(4)
             ]
         )
+        # One shared readout mapper is reused for P2/P4/P8/P16.  Pooling is
+        # parameter-free; the only readout parameters are the two bottleneck
+        # projections below (1024->bottleneck->1024 for the default DPT width).
+        self.readout_bottleneck = nn.Sequential(
+            nn.Linear(out_channels, readout_bottleneck_channels),
+            nn.GELU(),
+            nn.Linear(readout_bottleneck_channels, out_channels),
+            nn.GELU(),
+        )
+
+    def forward(self, pyramid, sensor_hw=None, patch_size=None):
+        if len(pyramid) != 4:
+            raise ValueError(f"expected P2/P4/P8/P16, got {len(pyramid)} levels")
+        tokens, readout_tokens, spatial_shapes = [], [], []
+        for features, adapter in zip(pyramid, self.layers):
+            adapted = adapter(features)
+            spatial_shapes.append(tuple(map(int, adapted.shape[-2:])))
+            tokens.append(adapted.flatten(2).transpose(1, 2))
+            pooled = adapted.mean(dim=(-2, -1))
+            readout_tokens.append(self.readout_bottleneck(pooled))
+        return tokens, readout_tokens, spatial_shapes
+
+
+class LegacyDPTSpatialAdapter(nn.Module):
+    """Historical native-pyramid adapter with four independent readouts.
+
+    This class exists only for exact evaluation of checkpoints created before
+    the shared readout bottleneck migration. New training must use
+    :class:`DPTSpatialAdapter`.
+    """
+
+    def __init__(self, in_channels=128, out_channels=1024, hidden_channels=256):
+        super().__init__()
+        hidden_channels = int(hidden_channels)
+        if hidden_channels <= 0 or hidden_channels % 32:
+            raise ValueError("hidden_channels must be a positive multiple of 32")
+        self.layers = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.Conv2d(in_channels, hidden_channels, 1, bias=False),
+                    nn.GroupNorm(32, hidden_channels),
+                    nn.GELU(),
+                    nn.Conv2d(hidden_channels, out_channels, 1),
+                )
+                for _ in range(4)
+            ]
+        )
+        # Historical key layout is readout.{0..3}.2.{weight,bias}.
         self.readout = nn.ModuleList(
             [
                 nn.Sequential(
@@ -77,6 +140,7 @@ class EventDepthModel(nn.Module):
         freeze_dpt=False,
         dpt_trainable_tail=0,
         adapter_hidden_channels=256,
+        adapter_readout_bottleneck_channels=128,
         adapter_initialization_seed=None,
         dpt_initialization_seed=None,
         min_depth=0.1,
@@ -90,6 +154,9 @@ class EventDepthModel(nn.Module):
                 in_channels=backbone.dim,
                 out_channels=1024,
                 hidden_channels=int(adapter_hidden_channels),
+                readout_bottleneck_channels=int(
+                    adapter_readout_bottleneck_channels
+                ),
             )
         with _seeded_cpu_initialization(dpt_initialization_seed):
             self.dpt_head = KittiDPTHead()

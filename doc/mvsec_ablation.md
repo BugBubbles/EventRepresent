@@ -105,3 +105,30 @@ writes to `runs/depth_ablation/comparison_10k_vs_random/`:
 For RMSE/AbsRel/SILog lower is treated as better; for delta1/delta2/delta3
 higher is treated as better. `relative_improvement_percent` is signed so that a
 positive value always favors the 10k pretrained encoder.
+
+## Lightweight shared readout bottleneck
+
+The active downstream configs use `depth.adapter_readout_bottleneck_channels: 128`.
+`DPTSpatialAdapter` keeps four independent spatial channel adapters, but the four
+old full-width readout projections have been removed.  Each adapted map is mean
+pooled and passed through the *same* `1024 -> 128 -> 1024` bottleneck.  The DPT
+receives the same four `[B,1024]` readout tokens and the same native spatial
+shapes as before, so no KITTI DPT tensor/key layout changes are required.
+
+For the M configuration (`in=96`, spatial hidden width `192`) this reduces the
+adapter from about 5.064M parameters to about 1.129M; the shared readout itself
+is 263,296 parameters.
+
+Convenience launchers:
+
+```bash
+# Two concurrent full-finetune branches on two GPUs.
+./scripts/run_mvsec_bottleneck_finetune.sh --gpus 0,1 [other runner args]
+
+# Four concurrent finetune/probe x pretrained/random branches.
+./scripts/run_mvsec_bottleneck_suite.sh --gpus 0,1,2,3 [other runner args]
+```
+
+The wrappers use the existing process-level GPU isolation runner: every child
+receives one distinct `CUDA_VISIBLE_DEVICES`, so experiments run concurrently
+without changing the single-GPU numerical path inside `train_mvsec_depth.py`.

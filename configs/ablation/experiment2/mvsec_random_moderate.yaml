@@ -1,0 +1,69 @@
+backbone_config: configs/backbone_m.yaml
+comparison:
+  experiment: 2
+  recipe: moderate
+  variant: random
+  protocol: finetune
+dataset:
+  root: /tmp/MVSEC
+  sensor_hw:
+  - 260
+  - 346
+  train_frame_stride: 1
+  train_sequences:
+  - outdoor_day2
+  val_frame_stride: 1
+  val_sequences:
+  - outdoor_day1
+  - outdoor_night1
+  - outdoor_night2
+  - outdoor_night3
+depth:
+  adapter_hidden_channels: 192
+  adapter_initialization_seed: 3408
+  architecture: dpt
+  dpt_initialization_seed: 3409
+  dpt_pretrained: pretrained/dinov2_vitl14_kitti_dpt_head.pth
+  dpt_trainable_tail: 0
+  encoder_initialization_seed: 3407
+  event_window_ms: 50.0
+  freeze_dpt: false
+  frozen_backbone: false
+  gradient_weight: 1.0
+  max_depth: 80.0
+  max_events: 16000
+  min_depth: 0.1
+  min_events: 512
+  patch_size: 16
+  pretrained_components: []
+  pretrained_max_events: 16000
+pretrained_backbone: null
+run:
+  name: mvsec_m_exp2_moderate_random
+  root: runs
+  task: depth_ablation
+training:
+  batch_size: 2
+  betas:
+  - 0.9
+  - 0.999
+  epochs: 6
+  grad_clip: 1.0
+  log_interval: 20
+  lr: 0.0001
+  lr_groups:
+    adapter:
+      lr: 0.0001
+      min_lr: 1.0e-06
+    dpt:
+      lr: 5.0e-05
+      min_lr: 5.0e-07
+    encoder:
+      lr: 2.0e-05
+      min_lr: 2.0e-07
+  min_lr: 1.0e-06
+  num_workers: 2
+  precision: bf16
+  prefetch_factor: 2
+  seed: 3407
+  weight_decay: 0.01

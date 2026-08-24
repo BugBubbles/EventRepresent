@@ -12,6 +12,7 @@ depth:
   dpt_pretrained: pretrained/dinov2_vitl14_kitti_dpt_head.pth
   frozen_backbone: false
   pretrained_components: [backbone, neck]
+  adapter_readout_bottleneck_channels: 128
   adapter_hidden_channels: 256
   event_window_ms: 50.0
   max_events: 10000

@@ -79,7 +79,7 @@ P8  ─► channel adapter ─► tokens @ (H8,W8)  ┤
 P16 ─► channel adapter ─► tokens @ (H16,W16)┘
 ```
 
-每层同时产生一个 learned readout token。`KittiDPTHead` 的 native path 按显式 `spatial_shapes` reshape，跳过 ViT equal-grid reassemble 中的尺度制造层，然后执行原有 project/convolution/fusion/depth head。
+每层同时产生一个 learned readout token。readout 不再由四个独立 `1024→1024` Linear 生成，而是先对各尺度 feature 做 global mean pooling，再复用同一个共享 `1024→B→1024` bottleneck（主配置 `B=128`）。四层仍各自得到 `[B,1024]` token，因此 `KittiDPTHead` 的接口完全不变。`KittiDPTHead` 的 native path 按显式 `spatial_shapes` reshape，跳过 ViT equal-grid reassemble 中的尺度制造层，然后执行原有 project/convolution/fusion/depth head。
 
 因此事件 neck 的空间金字塔在进入 DPT 后仍保持真实 P2/P4/P8/P16 几何。
 

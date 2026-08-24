@@ -1,14 +1,14 @@
 """Fine-tune a DPT depth decoder on MVSEC with a frozen SSL event backbone."""
 
 from __future__ import annotations
-import argparse, contextlib, random
+import argparse, contextlib, math, random
 from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as functional
 import yaml
 from torch.optim import AdamW
-from torch.optim.lr_scheduler import CosineAnnealingLR
+from torch.optim.lr_scheduler import CosineAnnealingLR, LambdaLR
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 from utils.tensorboard import make_summary_writer
@@ -52,6 +52,105 @@ def make_loader(dataset, training, shuffle):
         prefetch_factor=int(training["prefetch_factor"]) if workers else None,
         collate_fn=mvsec_depth_collate,
     )
+
+
+def build_depth_optimizer(model, training):
+    """Build AdamW and its epoch scheduler, optionally with discriminative LRs.
+
+    ``training.lr_multipliers`` is an optional mapping over ``backbone``,
+    ``neck``, ``adapter`` and ``dpt``.  The configured ``training.lr`` remains
+    the reference LR.  When multipliers are present, all groups share the same
+    cosine *ratio* so their LR ratios stay constant through training.
+
+    Existing configs without ``lr_multipliers`` keep the historical optimizer
+    and scheduler exactly unchanged.
+    """
+    base_lr = float(training["lr"])
+    min_lr = float(training["min_lr"])
+    if base_lr <= 0.0:
+        raise ValueError("training.lr must be positive")
+    if not 0.0 <= min_lr <= base_lr:
+        raise ValueError("training.min_lr must be in [0, training.lr]")
+
+    multipliers = training.get("lr_multipliers")
+    if not multipliers:
+        optimizer = AdamW(
+            [parameter for parameter in model.parameters() if parameter.requires_grad],
+            lr=base_lr,
+            weight_decay=training["weight_decay"],
+            betas=tuple(training["betas"]),
+        )
+        scheduler = CosineAnnealingLR(
+            optimizer, T_max=int(training["epochs"]), eta_min=min_lr
+        )
+        return optimizer, scheduler
+
+    allowed = {"backbone", "neck", "adapter", "dpt"}
+    unknown = set(multipliers) - allowed
+    if unknown:
+        raise ValueError(f"unknown training.lr_multipliers keys: {sorted(unknown)}")
+    resolved = {name: float(multipliers.get(name, 1.0)) for name in allowed}
+    if any(value <= 0.0 for value in resolved.values()):
+        raise ValueError("all training.lr_multipliers values must be positive")
+
+    modules = (
+        ("backbone", model.backbone),
+        ("neck", model.neck),
+        ("adapter", model.spatial_adapter),
+        ("dpt", model.dpt_head),
+    )
+    parameter_groups = []
+    assigned = set()
+    for name, module in modules:
+        parameters = [parameter for parameter in module.parameters() if parameter.requires_grad]
+        if not parameters:
+            continue
+        duplicate = assigned.intersection(map(id, parameters))
+        if duplicate:
+            raise RuntimeError(f"parameters were assigned to more than one LR group: {name}")
+        assigned.update(map(id, parameters))
+        parameter_groups.append(
+            {
+                "name": name,
+                "params": parameters,
+                "lr": base_lr * resolved[name],
+            }
+        )
+
+    trainable = {id(parameter) for parameter in model.parameters() if parameter.requires_grad}
+    if assigned != trainable:
+        raise RuntimeError(
+            "discriminative LR grouping did not cover all trainable parameters; "
+            f"missing={len(trainable - assigned)}, extra={len(assigned - trainable)}"
+        )
+    if not parameter_groups:
+        raise RuntimeError("model has no trainable parameters")
+
+    optimizer = AdamW(
+        parameter_groups,
+        lr=base_lr,
+        weight_decay=training["weight_decay"],
+        betas=tuple(training["betas"]),
+    )
+    min_ratio = min_lr / base_lr
+    epochs = int(training["epochs"])
+
+    def cosine_ratio(epoch):
+        progress = min(max(float(epoch) / max(epochs, 1), 0.0), 1.0)
+        return min_ratio + (1.0 - min_ratio) * 0.5 * (1.0 + math.cos(math.pi * progress))
+
+    scheduler = LambdaLR(optimizer, lr_lambda=[cosine_ratio] * len(parameter_groups))
+    return optimizer, scheduler
+
+
+def optimizer_group_report(optimizer):
+    return {
+        str(group.get("name", f"group_{index}")): {
+            "lr": float(group["lr"]),
+            "parameters": int(sum(parameter.numel() for parameter in group["params"])),
+        }
+        for index, group in enumerate(optimizer.param_groups)
+    }
 
 
 def colorize_depth(depth, valid, min_depth, max_depth):
@@ -196,6 +295,9 @@ def main():
             freeze_dpt=depth_cfg.get("freeze_dpt", False),
             dpt_trainable_tail=depth_cfg.get("dpt_trainable_tail", 0),
             adapter_hidden_channels=depth_cfg.get("adapter_hidden_channels", 256),
+            adapter_readout_bottleneck_channels=depth_cfg.get(
+                "adapter_readout_bottleneck_channels", 128
+            ),
             adapter_initialization_seed=depth_cfg.get(
                 "adapter_initialization_seed"
             ),
@@ -219,6 +321,17 @@ def main():
     else:
         raise ValueError(f"unknown depth.architecture: {architecture}")
     print("depth head initialization:", report)
+    module_counts = {
+        "backbone": sum(parameter.numel() for parameter in model.backbone.parameters()),
+        "neck": sum(parameter.numel() for parameter in model.neck.parameters()),
+        "adapter": sum(parameter.numel() for parameter in model.spatial_adapter.parameters()),
+        "adapter_readout": sum(
+            parameter.numel()
+            for parameter in model.spatial_adapter.readout_bottleneck.parameters()
+        ),
+        "dpt": sum(parameter.numel() for parameter in model.dpt_head.parameters()),
+    }
+    print("parameter counts:", module_counts)
     train_set = MVSECDepthDataset(
         cfg["dataset"]["root"],
         cfg["dataset"]["train_sequences"],
@@ -244,15 +357,8 @@ def main():
     train_loader, val_loader = make_loader(train_set, training, True), make_loader(
         val_set, training, False
     )
-    optimizer = AdamW(
-        [p for p in model.parameters() if p.requires_grad],
-        lr=training["lr"],
-        weight_decay=training["weight_decay"],
-        betas=tuple(training["betas"]),
-    )
-    scheduler = CosineAnnealingLR(
-        optimizer, T_max=training["epochs"], eta_min=training["min_lr"]
-    )
+    optimizer, scheduler = build_depth_optimizer(model, training)
+    print("optimizer groups:", optimizer_group_report(optimizer))
     run = resolve_run_layout(
         cfg,
         task="depth",
@@ -307,6 +413,13 @@ def main():
                     terms["depth_gradient_l1"].item(),
                     epoch * len(train_loader) + batches,
                 )
+                for group_index, group in enumerate(optimizer.param_groups):
+                    group_name = str(group.get("name", f"group_{group_index}"))
+                    writer.add_scalar(
+                        f"train_step/lr/{group_name}",
+                        float(group["lr"]),
+                        epoch * len(train_loader) + batches,
+                    )
         metrics = validate(
             model,
             val_loader,
@@ -323,6 +436,8 @@ def main():
             "optimizer": optimizer.state_dict(),
             "scheduler": scheduler.state_dict(),
             "configuration": cfg,
+            "adapter_architecture": "shared_readout_bottleneck",
+            "optimizer_groups": optimizer_group_report(optimizer),
             "validation": metrics,
         }
         torch.save(checkpoint, run.checkpoints / "last.ckpt")

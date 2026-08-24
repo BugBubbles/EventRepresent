@@ -15,6 +15,7 @@ depth:
   encoder_initialization_seed: 3407
   adapter_initialization_seed: 3408
   dpt_initialization_seed: 3409
+  adapter_readout_bottleneck_channels: 128
   adapter_hidden_channels: 192
   event_window_ms: 50.0
   max_events: 16000

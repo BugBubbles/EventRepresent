@@ -10,6 +10,7 @@ from tqdm import tqdm
 from data import MVSECDepthDataset, mvsec_depth_collate
 from losses import depth_metric_sums, finalize_depth_metrics, merge_depth_metric_sums
 from models import EventDepthModel, build_backbone
+from models.event_depth import LegacyDPTSpatialAdapter
 from train_mvsec_depth import autocast, read_yaml
 
 
@@ -39,11 +40,35 @@ def build_model(checkpoint, device):
         backbone, neck, patch_size=depth.get("patch_size", 16),
         freeze_dpt=depth.get("freeze_dpt", False), dpt_trainable_tail=depth.get("dpt_trainable_tail", 0),
         adapter_hidden_channels=depth.get("adapter_hidden_channels", 256),
+        adapter_readout_bottleneck_channels=depth.get(
+            "adapter_readout_bottleneck_channels", 128
+        ),
         adapter_initialization_seed=depth.get("adapter_initialization_seed"),
         dpt_initialization_seed=depth.get("dpt_initialization_seed"),
         min_depth=depth["min_depth"], max_depth=depth["max_depth"],
     )
-    model.load_state_dict(checkpoint["model"], strict=True)
+    state = checkpoint["model"]
+    legacy_readout = any(
+        name.startswith("spatial_adapter.readout.") for name in state
+    )
+    shared_readout = any(
+        name.startswith("spatial_adapter.readout_bottleneck.") for name in state
+    )
+    if legacy_readout and shared_readout:
+        raise RuntimeError(
+            "checkpoint contains both legacy and shared-bottleneck adapter readout keys"
+        )
+    if legacy_readout:
+        model.spatial_adapter = LegacyDPTSpatialAdapter(
+            in_channels=backbone.dim,
+            out_channels=1024,
+            hidden_channels=depth.get("adapter_hidden_channels", 256),
+        )
+        print(
+            "WARNING: loading legacy MVSEC adapter checkpoint with four independent "
+            "1024->1024 readout projections; new training uses the shared bottleneck."
+        )
+    model.load_state_dict(state, strict=True)
     return model.to(device).eval(), configuration
 
 

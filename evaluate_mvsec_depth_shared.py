@@ -44,6 +44,7 @@ def main():
         dataset_cfg["root"], dataset_cfg["val_sequences"], event_window_ms=depth["event_window_ms"],
         max_events=depth["max_events"], min_events=depth["min_events"],
         frame_stride=dataset_cfg["val_frame_stride"], min_depth=depth["min_depth"], max_depth=depth["max_depth"],
+        sensor_hw=dataset_cfg.get("sensor_hw", (260, 346)),
     )
     loader = DataLoader(
         dataset, batch_size=args.batch_size or int(training["batch_size"]), shuffle=False,
@@ -59,8 +60,14 @@ def main():
                 pyramid, _, _ = model.neck(encoded.event_features, batch.sensor_hw,
                                             encoded.visible_coords_pixel[:, :2], encoded.event_ptr)
                 for total, adapter in zip(totals, adapters):
-                    tokens, patch_h, patch_w = adapter(pyramid, batch.sensor_hw, model.patch_size)
-                    prediction = model.dpt_head(tokens, patch_h, patch_w)
+                    tokens, readout_tokens, spatial_shapes = adapter(
+                        pyramid, batch.sensor_hw, model.patch_size
+                    )
+                    prediction = model.dpt_head(
+                        tokens,
+                        spatial_shapes=spatial_shapes,
+                        readout_tokens=readout_tokens,
+                    )
                     prediction = functional.interpolate(
                         prediction, size=(int(batch.sensor_hw[:, 0].max()), int(batch.sensor_hw[:, 1].max())),
                         mode="bilinear", align_corners=False,

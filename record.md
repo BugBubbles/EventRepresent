@@ -480,3 +480,93 @@ The verified portion covers command/config preparation, controlled-variable
 checks, GPU isolation environment assignment, concurrent process scheduling,
 failure-safe launcher logic via regression tests, and all CPU/reference tests
 not blocked by the missing checkpoint asset.
+
+
+## 2026-08-22：DPT adapter shared bottleneck readout 与并行微调脚本
+
+### 1. Adapter readout 降参
+
+`models/event_depth.py::DPTSpatialAdapter` 已删除四个独立的
+`Linear(1024,1024)` readout。P2/P4/P8/P16 的 spatial channel adapter 和原生空间
+尺寸保持不变；每层 adapted feature 先做 global mean pooling，再复用同一个
+`1024 -> 128 -> 1024` bottleneck 产生 `[B,1024]` readout token。bottleneck 宽度由
+`depth.adapter_readout_bottleneck_channels` 配置，当前主配置与 ablation 配置均为 128。
+
+M 配置 (`in=96`, spatial hidden=192) 的 adapter 参数量由约 5.064M 降到
+**1,129,088**，其中共享 readout 为 **263,296**。`KittiDPTHead` 源码与 56-tensor
+state-dict layout 未改，backbone/neck 数据流未改。
+
+### 2. 评估接口回归修复
+
+`evaluate_mvsec_depth_shared.py` 的 adapter 调用从遗留的
+`(tokens, patch_h, patch_w)` 修正为当前 native-pyramid 的
+`(tokens, readout_tokens, spatial_shapes)`，并继续通过 DPT 的
+`readout_tokens=` / `spatial_shapes=` keyword path；同时补齐配置中的 `sensor_hw`。
+
+### 3. 一键脚本
+
+新增：
+
+- `scripts/test_bottleneck_adapter.sh`：compileall 与除独立 Gloo multiprocessing
+  bookkeeping 用例外的完整 CPU/reference regression；如宿主支持稳定的 Gloo spawn，
+  可用 `RUN_DDP_TESTS=1` 额外执行该预训练 DDP 用例；
+- `scripts/run_mvsec_bottleneck_finetune.sh`：默认运行 finetune pretrained/random 两个
+  分支，可用 `--gpus 0,1` 两卡并行；
+- `scripts/run_mvsec_bottleneck_suite.sh`：运行 finetune/probe × pretrained/random 四个
+  分支，可用 `--gpus 0,1,2,3` 四卡并行。
+
+并行方式保持 process-level experiment parallelism：每个训练 child 只看到一个
+独立 `CUDA_VISIBLE_DEVICES`，不改变现有单实验训练数值路径。
+
+### 4. 本轮验证状态
+
+当前交付容器为 CPU-only，未声称实测 CUDA/NCCL 或 4090 显存。已完成：
+
+- `python -m compileall -q .`：通过；
+- adapter/DPT/ablation targeted tests：**13 passed, 1 skipped**；
+- 一次完整 `EVENT_SSL_DISABLE_CUDA_EXT=1 PYTHONPATH=. pytest -q tests`：
+  **27 passed, 3 skipped**；
+- `scripts/test_bottleneck_adapter.sh` 默认稳定回归集：**26 passed, 3 skipped**；
+- M 模型实际构建参数：backbone **1,735,232**，neck **991,012**，adapter
+  **1,129,088**（其中共享 readout **263,296**），DPT **34,190,017**，总计
+  **38,045,349**；DPT state dict 仍为 **56 tensors**；
+- 两卡 finetune wrapper dry-run 映射为 pretrained->GPU0、random->GPU1；
+- 四卡 suite wrapper dry-run 映射为 finetune/pretrained->0、finetune/random->1、
+  probe/pretrained->2、probe/random->3。
+
+当前容器中重复单独运行 `tests/test_pretrain_ddp_bookkeeping.py` 时存在 Gloo spawn
+偶发挂起，因此一键 adapter 测试脚本默认不执行该与 downstream adapter 无关的
+预训练 multiprocessing 用例；需要时显式设置 `RUN_DDP_TESTS=1`。
+
+## 2026-08-22：MVSEC legacy adapter checkpoint 评估兼容
+
+`evaluate_mvsec_depth.py` 现在会根据 state-dict key 自动区分两种 downstream adapter：
+当前 shared bottleneck (`spatial_adapter.readout_bottleneck.*`) 与历史四路 full-width readout
+(`spatial_adapter.readout.{0..3}.2.*`)。历史 checkpoint 会使用仅用于评估的
+`LegacyDPTSpatialAdapter` strict-load，避免用 `strict=False` 静默丢弃 readout 权重；新训练路径仍只构建
+`DPTSpatialAdapter` shared bottleneck，不回退到旧结构。若一个 checkpoint 同时包含两套 key，会直接报错。
+
+## 2026-08-22：Experiment 2 discriminative-LR 完整 runner 与 stale-checkpoint 防护
+
+新增 `scripts/run_mvsec_experiment2_discriminative_lr.py/.sh` 与四份显式 Experiment-2
+配置。默认同时运行 conservative/aggressive 两个 profile，每个 profile 都包含
+TESPEC-10k 与 random 两个受控分支，因此 `--gpus 2,3,4,5` 会并发启动四个单卡训练。
+`train_mvsec_depth.py` 新增可选 `training.lr_multipliers`：backbone/neck/adapter/DPT
+分别建 AdamW parameter group；存在 multipliers 时使用保持组间 LR 比例不变的 cosine
+ratio scheduler。没有该字段的既有配置仍沿用原 AdamW + CosineAnnealingLR 行为。
+
+Experiment-2 runner 的 `--overwrite` 会删除解析后的准确 run directory；训练完成后、
+评估开始前还会 strict 检查 `best.ckpt` 的保存 run name、bottleneck 配置和 state-dict
+adapter key。新实验只接受 `spatial_adapter.readout_bottleneck.*`，因此旧
+`spatial_adapter.readout.{0..3}.*` 文件不能再混入新结果。`--smoke` 额外使用 `_smoke`
+run name，避免 smoke 覆盖正式实验。standalone evaluator 的 legacy strict-load 兼容仍保留，
+仅用于历史 checkpoint 评估。
+
+### 2026-08-22 Experiment-2 本轮交付验证
+
+- `python -m compileall -q .`：通过；
+- Experiment-2 / adapter / DPT / ablation 定向回归：**17 passed, 1 skipped**；
+- `EVENT_SSL_DISABLE_CUDA_EXT=1 PYTHONPATH=. pytest -q tests --ignore=tests/test_pretrain_ddp_bookkeeping.py`：**32 passed, 3 skipped**；
+- 完整 `pytest -q tests` 在既有 `tests/test_pretrain_ddp_bookkeeping.py` Gloo multiprocessing 用例处超时；该文件单独运行 30 秒同样超时，与 `record.md` 已记录的容器级偶发/持续 Gloo spawn 挂起一致；
+- 使用临时 TESPEC metadata checkpoint 与 DPT placeholder 做 Experiment-2 `--smoke --overwrite --dry-run --gpus 2,3,4,5`：通过，映射为 conservative/10k->2、conservative/random->3、aggressive/10k->4、aggressive/random->5，且 smoke run 自动添加 `_smoke`；
+- 当前交付环境仍为 CPU-only，未运行真实 MVSEC、CUDA KD extension 或四卡训练，因此最终 GPU smoke 必须在用户服务器执行。
