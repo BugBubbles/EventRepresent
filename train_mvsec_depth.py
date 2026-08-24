@@ -247,6 +247,12 @@ def main():
         default=None,
         help="override the configured KITTI DPT-head checkpoint",
     )
+    parser.add_argument(
+        "--dpt-variant",
+        choices=("vitl14", "vits14"),
+        default=None,
+        help="override depth.dpt_variant (default remains vitl14 for legacy configs)",
+    )
     parser.add_argument("--epochs", type=int, default=None, help="override training.epochs")
     parser.add_argument(
         "--max-train-batches",
@@ -267,6 +273,10 @@ def main():
         cfg["training"]["epochs"] = int(args.epochs)
     if args.run_name is not None:
         cfg.setdefault("run", {})["name"] = str(args.run_name)
+    if args.dpt_variant is not None:
+        cfg.setdefault("depth", {})["dpt_variant"] = str(args.dpt_variant)
+    if args.dpt_pretrained is not None:
+        cfg.setdefault("depth", {})["dpt_pretrained"] = str(args.dpt_pretrained)
     training, depth_cfg = cfg["training"], cfg["depth"]
     if not 1 <= int(training["epochs"]) <= 20:
         raise ValueError("training.epochs must be in [1, 20]")
@@ -294,6 +304,7 @@ def main():
             patch_size=depth_cfg.get("patch_size", 16),
             freeze_dpt=depth_cfg.get("freeze_dpt", False),
             dpt_trainable_tail=depth_cfg.get("dpt_trainable_tail", 0),
+            dpt_variant=depth_cfg.get("dpt_variant", "vitl14"),
             adapter_hidden_channels=depth_cfg.get("adapter_hidden_channels", 256),
             adapter_readout_bottleneck_channels=depth_cfg.get(
                 "adapter_readout_bottleneck_channels", 128

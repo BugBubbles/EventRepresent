@@ -8,7 +8,7 @@ import torch
 from torch import nn
 import torch.nn.functional as functional
 from .event_backbone import EventBackbone
-from .kitti_dpt import KittiDPTHead
+from .kitti_dpt import KittiDPTHead, resolve_kitti_dpt_spec
 from .pyramid_neck import SpatialPyramidNeck
 
 
@@ -24,14 +24,12 @@ def _seeded_cpu_initialization(seed):
 
 
 class DPTSpatialAdapter(nn.Module):
-    """Map native P2/P4/P8/P16 maps to DPT's 1024-channel token interface.
+    """Map native P2/P4/P8/P16 maps to a configured DPT token interface.
 
-    Spatial resolution is preserved.  Each level emits one learned global
-    readout token with exactly the same ``[B, 1024]`` interface expected by the
-    native-pyramid DPT path.  The readout transform is deliberately *shared*
-    across all four pyramid levels and uses a low-dimensional bottleneck rather
-    than four independent 1024->1024 projections.  This keeps the adapter a
-    lightweight modality bridge while leaving the DPT parameter layout intact.
+    Spatial resolution is preserved. Each level emits one learned global
+    readout token with the same width as the selected DINOv2 DPT checkpoint
+    (1024 for ViT-L/14, 384 for ViT-S/14). The readout transform is shared
+    across all four pyramid levels and uses a low-dimensional bottleneck.
     """
 
     def __init__(
@@ -59,9 +57,9 @@ class DPTSpatialAdapter(nn.Module):
                 for _ in range(4)
             ]
         )
-        # One shared readout mapper is reused for P2/P4/P8/P16.  Pooling is
+        # One shared readout mapper is reused for P2/P4/P8/P16. Pooling is
         # parameter-free; the only readout parameters are the two bottleneck
-        # projections below (1024->bottleneck->1024 for the default DPT width).
+        # projections below (feature_dim->bottleneck->feature_dim).
         self.readout_bottleneck = nn.Sequential(
             nn.Linear(out_channels, readout_bottleneck_channels),
             nn.GELU(),
@@ -139,6 +137,7 @@ class EventDepthModel(nn.Module):
         patch_size=16,
         freeze_dpt=False,
         dpt_trainable_tail=0,
+        dpt_variant="vitl14",
         adapter_hidden_channels=256,
         adapter_readout_bottleneck_channels=128,
         adapter_initialization_seed=None,
@@ -149,17 +148,20 @@ class EventDepthModel(nn.Module):
         super().__init__()
         self.backbone = backbone
         self.neck = neck
+        dpt_spec = resolve_kitti_dpt_spec(dpt_variant)
+        self.dpt_variant = dpt_spec.variant
+        self.dpt_feature_dim = dpt_spec.feature_dim
         with _seeded_cpu_initialization(adapter_initialization_seed):
             self.spatial_adapter = DPTSpatialAdapter(
                 in_channels=backbone.dim,
-                out_channels=1024,
+                out_channels=self.dpt_feature_dim,
                 hidden_channels=int(adapter_hidden_channels),
                 readout_bottleneck_channels=int(
                     adapter_readout_bottleneck_channels
                 ),
             )
         with _seeded_cpu_initialization(dpt_initialization_seed):
-            self.dpt_head = KittiDPTHead()
+            self.dpt_head = KittiDPTHead(self.dpt_variant)
         self.patch_size = int(patch_size)
         self.freeze_dpt = bool(freeze_dpt)
         self.dpt_trainable_tail = int(dpt_trainable_tail)
@@ -318,9 +320,8 @@ def build_backbone(
         neck.eval()
     return backbone, neck
 
-
 def load_kitti_dpt_head(head, path):
-    """Strictly load the only supported DINOv2 ViT-L KITTI DPT head format."""
+    """Strict-load a supported DINOv2 ViT-S/14 or ViT-L/14 KITTI DPT head."""
     checkpoint_path = Path(path)
     if not checkpoint_path.is_file():
         raise FileNotFoundError(
@@ -342,5 +343,32 @@ def load_kitti_dpt_head(head, path):
     }
     if len(weights) != 56:
         raise RuntimeError(f"expected 56 decode_head tensors, found {len(weights)}")
+
+    project_key = "reassemble_blocks.projects.0.conv.weight"
+    if project_key not in weights:
+        raise RuntimeError(f"DPT checkpoint is missing required tensor: {project_key}")
+    checkpoint_feature_dim = int(weights[project_key].shape[1])
+    checkpoint_channels = tuple(
+        int(weights[f"reassemble_blocks.projects.{index}.conv.weight"].shape[0])
+        for index in range(4)
+    )
+    expected_feature_dim = int(head.feature_dim)
+    expected_channels = tuple(map(int, head.reassemble_channels))
+    if checkpoint_feature_dim != expected_feature_dim or checkpoint_channels != expected_channels:
+        raise RuntimeError(
+            "DPT checkpoint/model variant mismatch: "
+            f"checkpoint feature_dim={checkpoint_feature_dim}, "
+            f"reassemble_channels={checkpoint_channels}; "
+            f"model variant={head.variant!r}, feature_dim={expected_feature_dim}, "
+            f"reassemble_channels={expected_channels}"
+        )
+
     head.load_state_dict(weights, strict=True)
-    return {"loaded": True, "tensors": len(weights), "source": str(checkpoint_path)}
+    return {
+        "loaded": True,
+        "variant": head.variant,
+        "feature_dim": expected_feature_dim,
+        "reassemble_channels": list(expected_channels),
+        "tensors": len(weights),
+        "source": str(checkpoint_path),
+    }

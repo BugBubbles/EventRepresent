@@ -1,5 +1,37 @@
 # Project modification record
 
+## 2026-08-24：Experiment 3 ViT-S/14 多卡一键 runner
+
+- 新增 `scripts/run_mvsec_experiment3_vits14.py/.sh`，调用风格与 Experiment 2 runner 一致。默认使用两张独立 GPU 并发运行 ViT-S/14 `pretrained_10k` 与 `random` 受控 A/B；`--gpus 2,3` 映射为 10k->GPU2、random->GPU3。
+- 新增可选 `--seeds` 多重复模式。例如 `--seeds 3407,3417 --gpus 2,3,4,5` 会并发启动 4 个单卡训练进程；每个 seed 内 pretrained/random 保持严格受控，显式 seed 同时派生 encoder/adapter/DPT 初始化 seed，并为 run name 添加 `_seed<S>` 防止覆盖。
+- runner 在训练前 strict-load ViT-S DPT 并校验 `feature_dim=384`、reassembly=`48/96/192/384`、56 个 decoder tensors；训练完成后还检查 `best.ckpt` 的 shared bottleneck adapter、`dpt_variant=vits14`、384-channel adapter 输出以及 ViT-S readout/reassembly tensor shape，拒绝 ViT-L/legacy/stale checkpoint 混入。
+- 新增 `tests/test_mvsec_experiment3.py` 与 `doc/mvsec_experiment3_vits14.md`。定向 Experiment-2/3/checkpoint 测试：10 passed；现有 `scripts/test_bottleneck_adapter.sh`：**40 passed, 3 skipped**，并使用真实 `pretrained/dinov2_vits14_kitti_dpt_head.pth` 完成 strict-load + forward/backward smoke。
+- 两卡 dry-run 和四卡双-seed dry-run 均通过。完整 `pytest -q tests` 仍在仓库已记录的 `test_pretrain_ddp_bookkeeping.py` Gloo multiprocessing 环境问题处挂起；本轮新增普通回归无失败。当前交付环境未进行真实 CUDA/NCCL 多卡训练，因此服务器仍需先跑 `--dry-run` / `--smoke` 再进行正式实验。
+
+---
+
+## 2026-08-24：Experiment-3 ViT-S 多卡一键 runner
+
+- 新增 `scripts/run_mvsec_experiment3_vits14.py` 与同名 `.sh` wrapper，调用方式和 Experiment-2 runner 保持一致。默认把 ViT-S `pretrained_10k` / `random` 两个 controlled jobs 同时放到两张独立 GPU；`--seeds a,b,...` 可在 `2*N` 张卡上同时运行 N 组独立 A/B pairs。
+- runner 启动前验证 TESPEC checkpoint `global_step`，并真实 strict-load ViT-S/14 DPT 权重，要求 feature width `384`、reassembly `[48,96,192,384]`。训练完成后再次验证 `best.ckpt` 的 shared readout adapter、384-channel adapter output 和 ViT-S DPT tensor shape，防止 stale ViT-L/legacy checkpoint 混入比较。
+- 支持与 Experiment 2 相同的 `--gpus`、`--mvsec-root`、`--pretrained-checkpoint`、`--dpt-checkpoint`、`--overwrite`、`--skip-training`、`--dry-run`、`--smoke` 参数；任一训练子进程失败时复用现有并发 runner 终止其他 active jobs。
+- 验证：`python -m compileall -q .` 通过；Experiment-2/3 targeted tests `8 passed`；排除既有 multiprocessing bookkeeping 用例后全套 CPU/reference tests `40 passed, 3 skipped`；完整 `pytest -q tests` 仍在既有 `test_pretrain_ddp_bookkeeping.py` 阶段发生容器级超时，无新增断言失败。真实 ViT-S M (`96 -> 192 -> 384`) strict-load + forward/backward smoke 通过。多 seed dry-run 已验证 `--seeds 3407,3417 --gpus 2,3,4,5` 正确产生四个并行 GPU-mapped jobs。当前环境未实测 CUDA/NCCL。
+
+---
+
+## 2026-08-24：ViT-S/14 KITTI DPT 深度初始化支持
+
+- `KittiDPTHead` 参数化支持 `vitl14`（1024；128/256/512/1024）和 `vits14`（384；48/96/192/384），默认仍为 `vitl14`，旧配置行为不变。
+- `EventDepthModel` 的 adapter 输出宽度自动跟随 DPT variant；M + ViT-S 为 `96 -> 192 -> 384`。
+- `load_kitti_dpt_head()` 在 strict load 前校验 checkpoint feature width 和四层 reassembly channels，禁止 ViT-S/ViT-L 静默错配。
+- 训练 CLI 新增 `--dpt-variant`，评估从 checkpoint 保存的 effective config 重建正确 variant。
+- 新增 `configs/mvsec_depth_m_vits14.yaml`、Experiment-3 10k/random 配置和真实权重 smoke。
+- 用户提供的 `pretrained/dinov2_vits14_kitti_dpt_head.pth` 已 strict-load 验证：56 个 decoder tensors，DPT 参数 `13,961,377`。M 配置 synthetic forward/backward 通过，输出 `[1,1,32,40]`，adapter 参数 `470,528`。
+- 当前 CPU/reference 环境验证：`python -m compileall -q .` 通过；排除既有 multiprocessing bookkeeping 用例后 `36 passed, 3 skipped`；完整 `pytest -q tests` 在 `test_pretrain_ddp_bookkeeping.py` 所在阶段超时，无新增断言失败。真实 ViT-S S/M smoke 均通过。当前环境未实测 CUDA/NCCL。
+
+---
+
+
 > **阅读顺序**：任何后续开发/调试先读本文件，再读 `doc/`。本记录描述的是当前有效实现；旧 stage1/stage2/stage3 配置代表历史实验，不应反向推断当前预训练代码。
 
 ## 2026-08-18：KD-tree 查询路径强制化与命名清理

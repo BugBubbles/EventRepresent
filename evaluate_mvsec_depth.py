@@ -39,6 +39,7 @@ def build_model(checkpoint, device):
     model = EventDepthModel(
         backbone, neck, patch_size=depth.get("patch_size", 16),
         freeze_dpt=depth.get("freeze_dpt", False), dpt_trainable_tail=depth.get("dpt_trainable_tail", 0),
+        dpt_variant=depth.get("dpt_variant", "vitl14"),
         adapter_hidden_channels=depth.get("adapter_hidden_channels", 256),
         adapter_readout_bottleneck_channels=depth.get(
             "adapter_readout_bottleneck_channels", 128
@@ -61,12 +62,13 @@ def build_model(checkpoint, device):
     if legacy_readout:
         model.spatial_adapter = LegacyDPTSpatialAdapter(
             in_channels=backbone.dim,
-            out_channels=1024,
+            out_channels=model.dpt_feature_dim,
             hidden_channels=depth.get("adapter_hidden_channels", 256),
         )
         print(
             "WARNING: loading legacy MVSEC adapter checkpoint with four independent "
-            "1024->1024 readout projections; new training uses the shared bottleneck."
+            f"{model.dpt_feature_dim}->{model.dpt_feature_dim} readout projections; "
+            "new training uses the shared bottleneck."
         )
     model.load_state_dict(state, strict=True)
     return model.to(device).eval(), configuration
