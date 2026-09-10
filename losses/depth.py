@@ -8,7 +8,37 @@ _DEPTH_METRIC_SUM_KEYS = (
     "log_error_squared_sum", "delta1_sum", "delta2_sum", "delta3_sum",
 )
 
-def multiscale_depth_loss(prediction, target, valid, scales=(1, 2, 4, 8), gradient_weight=1.0):
+def _depth_loss_transform(value, loss_space, min_depth, max_depth):
+    value = value.clamp(float(min_depth), float(max_depth))
+    if loss_space == "linear":
+        return value
+    if loss_space == "log":
+        return value.log()
+    if loss_space == "inverse":
+        return value.reciprocal()
+    raise ValueError(
+        f"unknown depth loss_space {loss_space!r}; expected linear, log, or inverse"
+    )
+
+
+def multiscale_depth_loss(
+    prediction,
+    target,
+    valid,
+    scales=(1, 2, 4, 8),
+    gradient_weight=1.0,
+    loss_space="linear",
+    min_depth=0.1,
+    max_depth=80.0,
+):
+    """Multi-scale depth loss in a configurable metric/log/inverse space.
+
+    The network always emits metric depth.  ``loss_space`` changes only the
+    regression/error parameterization, which keeps the native KITTI DPT output
+    calibration intact while enabling the controlled O05 short-training study.
+    Metrics are always computed later in meters.
+    """
+    loss_space = str(loss_space).strip().lower()
     l1_total = prediction.new_zeros(()); gradient_total = prediction.new_zeros(()); used = 0
     for scale in scales:
         size = (max(1, target.shape[-2] // scale), max(1, target.shape[-1] // scale))
@@ -16,15 +46,24 @@ def multiscale_depth_loss(prediction, target, valid, scales=(1, 2, 4, 8), gradie
         truth = functional.interpolate(target, size=size, mode="nearest")
         mask = functional.interpolate(valid.float(), size=size, mode="nearest").bool()
         if not mask.any(): continue
-        l1_total = l1_total + (pred - truth).abs()[mask].mean()
+        pred_loss = _depth_loss_transform(
+            pred, loss_space, min_depth=min_depth, max_depth=max_depth
+        )
+        truth_loss = _depth_loss_transform(
+            truth, loss_space, min_depth=min_depth, max_depth=max_depth
+        )
+        l1_total = l1_total + (pred_loss - truth_loss).abs()[mask].mean()
         horizontal = mask[..., :, 1:] & mask[..., :, :-1]; vertical = mask[..., 1:, :] & mask[..., :-1, :]
         grad = prediction.new_zeros(())
-        if horizontal.any(): grad = grad + ((pred[..., :, 1:] - pred[..., :, :-1]) - (truth[..., :, 1:] - truth[..., :, :-1])).abs()[horizontal].mean()
-        if vertical.any(): grad = grad + ((pred[..., 1:, :] - pred[..., :-1, :]) - (truth[..., 1:, :] - truth[..., :-1, :])).abs()[vertical].mean()
+        if horizontal.any(): grad = grad + ((pred_loss[..., :, 1:] - pred_loss[..., :, :-1]) - (truth_loss[..., :, 1:] - truth_loss[..., :, :-1])).abs()[horizontal].mean()
+        if vertical.any(): grad = grad + ((pred_loss[..., 1:, :] - pred_loss[..., :-1, :]) - (truth_loss[..., 1:, :] - truth_loss[..., :-1, :])).abs()[vertical].mean()
         gradient_total = gradient_total + grad; used += 1
     if not used: raise RuntimeError("depth batch contains no valid pixels")
     l1_total, gradient_total = l1_total / used, gradient_total / used
-    return l1_total + gradient_weight * gradient_total, {"depth_l1": l1_total.detach(), "depth_gradient_l1": gradient_total.detach()}
+    return l1_total + gradient_weight * gradient_total, {
+        "depth_l1": l1_total.detach(),
+        "depth_gradient_l1": gradient_total.detach(),
+    }
 
 @torch.no_grad()
 def depth_metric_sums(prediction, target, valid, min_depth=0.1, max_depth=80.0):

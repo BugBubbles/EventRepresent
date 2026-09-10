@@ -7,8 +7,12 @@ model:
   dropout: 0.10
   stochastic_depth_max: 0.15
 sampling:
-  d: 4
-  l: 8
+  d: 8
+  l: 16
+  groups: 4
+  query_chunk_size: 512
+  metric_scale_min: 0.5
+  metric_scale_max: 2.0
   base_radius: [0.02, 0.04, 0.08, 0.12]
   delta_radius: [0.03, 0.06, 0.12, 0.20]
   support_radius: [0.06, 0.12, 0.24, 0.40]

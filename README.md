@@ -1,24 +1,27 @@
-# EventRepresent: causal event pretraining + DPT depth
+# EventRepresent: causal event pretraining + stateless MVSEC depth
 
-当前工程以 raw-event DGA backbone 为主体，主预训练入口已经重构为**因果、流连续的 TESPEC 风格 masked intensity reconstruction**，下游 MVSEC 使用保留原生 P2/P4/P8/P16 的 DPT adapter。
+当前工程以 **continuous raw-event DGA backbone** 为主体。预训练使用因果、流连续的 TESPEC 风格 masked intensity reconstruction；MVSEC 下游保持**单窗口、stateless、全事件流**前向，不使用 voxel / 时空网格，也不使用 recurrent state。
 
-开始阅读/修改工程时请按顺序查看：
+开始修改工程前按 `AGENTS.md` 要求阅读 `record.md` 与 `doc/`。
 
-1. `record.md`：当前修改状态、限制、测试结果；
-2. `doc/framework.md`：模型数据流；
-3. `doc/ssl.md`：当前预训练协议；
-4. `doc/logging.md`：日志目录；
-5. `AGENTS.md`：后续 agent/开发规则。
-
-## 当前主配置
+## 当前唯一有效配置
 
 ```text
 configs/backbone_s.yaml       configs/pretrain_s.yaml       configs/mvsec_depth_s.yaml
 configs/backbone_m.yaml       configs/pretrain_m.yaml       configs/mvsec_depth_m.yaml
 configs/backbone_l.yaml       configs/pretrain_l.yaml       configs/mvsec_depth_l.yaml
+configs/mvsec_depth_m_vits14.yaml
 ```
 
-请先把配置中的 `/tmp/gen1`、`/tmp/MVSEC` 和 DPT checkpoint 路径替换为实际数据/权重位置。
+历史 `legacy` / `ablation` 配置已经删除，不再提供旧 checkpoint 迁移或旧 adapter/output 接口。
+
+## 当前 DGA
+
+- S/M/L sampling capacity：`(d,l,groups) = (4,4,1) / (8,12,2) / (8,16,4)`；
+- 每个 DGA layer 学习独立的 `x/y/t` anisotropic metric；
+- KD-tree 返回的真实邻居在聚合前保留，显式编码 neighbor→sample 与 neighbor→center 的连续 `(dx,dy,dt)`；
+- sampling groups 使用独立 deformable offsets；
+- MVSEC 50 ms 窗口内不再做 `max_events` 截断。
 
 ## 预训练
 
@@ -29,18 +32,11 @@ python train_pretrain.py --config configs/pretrain_m.yaml
 多卡：
 
 ```bash
-torchrun --standalone --nproc_per_node=4 train_pretrain.py --config configs/pretrain_m.yaml
+torchrun --standalone --nproc_per_node=4 \
+  train_pretrain.py --config configs/pretrain_m.yaml
 ```
 
-输出：
-
-```text
-runs/pretrain/tespec_m/
-  config.yaml
-  checkpoints/{last.ckpt,best.ckpt,step_*.ckpt}
-  tensorboard/
-  artifacts/
-```
+**注意：新 DGA 参数形状与旧 checkpoint 不兼容。** 预训练 checkpoint 必须由当前 S/M/L 配置生成，否则 strict load 会直接报错。
 
 ## MVSEC depth
 
@@ -48,55 +44,60 @@ runs/pretrain/tespec_m/
 python train_mvsec_depth.py --config configs/mvsec_depth_m.yaml
 ```
 
-当前 DPT event adapter 保留 P2/P4/P8/P16 原生空间尺度，不再把四层压到统一 P16 token grid。四层空间特征各自做 channel adaptation，但 global readout 现在共享一个 `1024→128→1024` bottleneck，不再包含四个独立的 `1024→1024` Linear。`depth.adapter_readout_bottleneck_channels` 可调整 bottleneck 宽度，默认 128。
+当前下游固定使用：
 
-两卡并行完成 pretrained-vs-random 全量微调：
+- raw events + `depth_image_raw`；
+- 窗口内全部事件；
+- P2/P4/P8/P16 native spatial pyramid；
+- backbone 当前窗口的四级 global latents 生成 DPT readout tokens；
+- KITTI DPT 原生 `min_depth + ReLU(raw)` metric-depth 参数化；
+- `gradient_weight = 0.1`。
+
+ViT-S/14 DPT：
 
 ```bash
-./scripts/run_mvsec_bottleneck_finetune.sh \
-  --gpus 0,1 \
+python train_mvsec_depth.py --config configs/mvsec_depth_m_vits14.yaml
+```
+
+## O05：linear / log / inverse loss-space 短训练
+
+三个分支保持模型输出和推理接口一致，只改变训练误差所在的深度空间；验证始终转回米制 RMSE 等指标。
+
+```bash
+./scripts/run_mvsec_loss_space_ablation.sh \
+  --gpus 0,1,2 \
+  --epochs 3 \
   --mvsec-root /path/to/MVSEC \
-  --pretrained-checkpoint /path/to/step_0010000.ckpt \
+  --pretrained-checkpoint /path/to/current_architecture_tespec_m.ckpt \
+  --dpt-checkpoint /path/to/dinov2_vitl14_kitti_dpt_head.pth \
+  --overwrite
+```
+
+先检查命令与生成配置：
+
+```bash
+./scripts/run_mvsec_loss_space_ablation.sh --dry-run --gpus 0,1,2
+```
+
+真实数据短冒烟：
+
+```bash
+./scripts/run_mvsec_loss_space_ablation.sh \
+  --smoke --overwrite --gpus 0,1,2 \
+  --mvsec-root /path/to/MVSEC \
+  --pretrained-checkpoint /path/to/current_architecture_tespec_m.ckpt \
   --dpt-checkpoint /path/to/dinov2_vitl14_kitti_dpt_head.pth
 ```
 
-四卡并行完成 finetune/probe × pretrained/random 全套实验：
-
-```bash
-./scripts/run_mvsec_bottleneck_suite.sh --gpus 0,1,2,3 \
-  --mvsec-root /path/to/MVSEC \
-  --pretrained-checkpoint /path/to/step_0010000.ckpt \
-  --dpt-checkpoint /path/to/dinov2_vitl14_kitti_dpt_head.pth
-```
-
-先做一键回归测试：
-
-```bash
-./scripts/test_bottleneck_adapter.sh
-# 如需额外跑预训练 Gloo multiprocessing bookkeeping：
-RUN_DDP_TESTS=1 ./scripts/test_bottleneck_adapter.sh
-```
-
-## Debug
+## Debug / verification
 
 ```bash
 python -m compileall -q .
-EVENT_SSL_DISABLE_CUDA_EXT=1 PYTHONPATH=. pytest -q tests
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 EVENT_SSL_DISABLE_CUDA_EXT=1 PYTHONPATH=. pytest -q tests
 ```
 
-CUDA/DGA 的最终性能与显存必须在目标 GPU 上额外验证；CPU/reference 测试不等价于 CUDA kernel 验证。
-
-## MVSEC Experiment 2: discriminative LR
-
-完整说明见 `doc/mvsec_experiment2_discriminative_lr.md`。四卡 smoke：
+本交付环境没有 CUDA 时，只能验证 CPU/reference path。修改 DGA 后仍需在服务器执行：
 
 ```bash
-python scripts/run_mvsec_experiment2_discriminative_lr.py \
-  --smoke --overwrite --gpus 2,3,4,5 \
-  --mvsec-root /path/to/MVSEC \
-  --pretrained-checkpoint /path/to/tespec_m_10k_best.ckpt \
-  --dpt-checkpoint /path/to/dinov2_vitl14_kitti_dpt_head.pth
+PYTHONPATH=. python tests/test_cuda_ops.py
 ```
-
-正式实验去掉 `--smoke`。runner 会在评估前验证新 checkpoint 必须使用
-`spatial_adapter.readout_bottleneck.*`，防止历史四路 readout checkpoint 混入结果。

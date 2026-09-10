@@ -112,8 +112,9 @@ class Reassemble(nn.Module):
         self.projects = nn.ModuleList(
             [Conv(self.feature_dim, channel, 1, bias=True) for channel in self.channels]
         )
-        # Kept with the exact pretrained parameter layout. They are used only
-        # for the original equal-grid ViT interface, not for a native pyramid.
+        # Retained only because they are part of the official pretrained DPT state dict.
+        # The event model always supplies a native P2/P4/P8/P16 pyramid, so these
+        # stride-changing layers are intentionally not executed.
         self.resize_layers = nn.ModuleList([
             nn.ConvTranspose2d(self.channels[0], self.channels[0], 4, 4),
             nn.ConvTranspose2d(self.channels[1], self.channels[1], 2, 2),
@@ -125,45 +126,28 @@ class Reassemble(nn.Module):
             for _ in self.channels
         ])
 
-    def forward(
-        self,
-        tokens,
-        patch_h=None,
-        patch_w=None,
-        *,
-        spatial_shapes=None,
-        readout_tokens=None,
-    ):
+    def forward(self, tokens, *, spatial_shapes, readout_tokens):
         if len(tokens) != 4:
             raise ValueError(f"expected four DPT token levels, got {len(tokens)}")
-        if spatial_shapes is not None and len(spatial_shapes) != len(tokens):
-            raise ValueError("spatial_shapes must contain one (H,W) pair per token level")
-        if readout_tokens is not None and len(readout_tokens) != len(tokens):
-            raise ValueError("readout_tokens must contain one token per feature level")
+        if len(spatial_shapes) != 4 or len(readout_tokens) != 4:
+            raise ValueError("native DPT requires four spatial shapes and four readout tokens")
         outputs = []
-        for level, (token, project, resize, readout) in enumerate(
-            zip(tokens, self.projects, self.resize_layers, self.readout_projects)
+        for level, (token, project, readout) in enumerate(
+            zip(tokens, self.projects, self.readout_projects)
         ):
             if token.ndim != 3 or token.shape[-1] != self.feature_dim:
                 raise ValueError(
-                    f"level {level} expected [B,N,{self.feature_dim}] tokens, "
-                    f"got {tuple(token.shape)}"
+                    f"level {level} expected [B,N,{self.feature_dim}] tokens, got {tuple(token.shape)}"
                 )
-            if spatial_shapes is None:
-                if patch_h is None or patch_w is None:
-                    raise ValueError("patch_h/patch_w are required for the legacy equal-grid DPT interface")
-                height, width = int(patch_h), int(patch_w)
-            else:
-                height, width = map(int, spatial_shapes[level])
+            height, width = map(int, spatial_shapes[level])
             if token.shape[1] != height * width:
                 raise ValueError(
                     f"level {level} token count {token.shape[1]} does not match {height}x{width}"
                 )
-            cls = token.mean(1) if readout_tokens is None else readout_tokens[level]
+            cls = readout_tokens[level]
             if cls.ndim != 2 or cls.shape[-1] != self.feature_dim:
                 raise ValueError(
-                    f"level {level} expected [B,{self.feature_dim}] readout token, "
-                    f"got {tuple(cls.shape)}"
+                    f"level {level} expected [B,{self.feature_dim}] readout token, got {tuple(cls.shape)}"
                 )
             cls = cls[:, None].expand_as(token)
             feature = (
@@ -171,23 +155,13 @@ class Reassemble(nn.Module):
                 .transpose(1, 2)
                 .reshape(token.shape[0], self.feature_dim, height, width)
             )
-            feature = project(feature)
-            # Native event pyramid already has P2/P4/P8/P16 resolution. Applying
-            # DPT's ViT reassembly strides here would destroy that information.
-            if spatial_shapes is None:
-                feature = resize(feature)
-            outputs.append(feature)
+            outputs.append(project(feature))
         return outputs
 
 
-class KittiDPTHead(nn.Module):
-    """Official KITTI DPT parameter layout with an optional native-pyramid path.
 
-    ``variant`` defaults to ``vitl14`` so historical callers/checkpoints retain
-    exactly the previous architecture. ``vits14`` selects the 384-wide DINO
-    interface and 48/96/192/384 reassembly channels used by the ViT-S/14 KITTI
-    DPT checkpoint; the 256-channel fusion and regression tail are unchanged.
-    """
+class KittiDPTHead(nn.Module):
+    """Official KITTI DPT parameter layout used through the native event pyramid."""
 
     def __init__(self, variant="vitl14"):
         super().__init__()
@@ -218,25 +192,14 @@ class KittiDPTHead(nn.Module):
             nn.Conv2d(32, 1, 1),
         )
 
-    def forward(
-        self,
-        tokens,
-        patch_h=None,
-        patch_w=None,
-        *,
-        spatial_shapes=None,
-        readout_tokens=None,
-    ):
+    def forward(self, tokens, *, spatial_shapes, readout_tokens):
         reassembled = self.reassemble_blocks(
             tokens,
-            patch_h,
-            patch_w,
             spatial_shapes=spatial_shapes,
             readout_tokens=readout_tokens,
         )
         features = [conv(value) for conv, value in zip(self.convs, reassembled)]
-        # Both the legacy path and the native P2/P4/P8/P16 path are ordered from
-        # fine to coarse. Explicit sizes make odd sensor dimensions safe.
+        # Native P2/P4/P8/P16 features are ordered from fine to coarse.
         path = self.fusion_blocks[0](features[3], size=features[2].shape[-2:])
         path = self.fusion_blocks[1](path, features[2], size=features[1].shape[-2:])
         path = self.fusion_blocks[2](path, features[1], size=features[0].shape[-2:])

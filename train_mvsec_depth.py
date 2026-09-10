@@ -199,6 +199,9 @@ def validate(model, loader, device, configuration, writer, epoch, max_batches=No
                     batch.depth,
                     batch.valid,
                     gradient_weight=depth_cfg["gradient_weight"],
+                    loss_space=depth_cfg.get("loss_space", "linear"),
+                    min_depth=depth_cfg["min_depth"],
+                    max_depth=depth_cfg["max_depth"],
                 )
             pixels = int(batch.valid.sum().item())
             batch_metric_sums = depth_metric_sums(
@@ -251,9 +254,15 @@ def main():
         "--dpt-variant",
         choices=("vitl14", "vits14"),
         default=None,
-        help="override depth.dpt_variant (default remains vitl14 for legacy configs)",
+        help="override depth.dpt_variant",
     )
     parser.add_argument("--epochs", type=int, default=None, help="override training.epochs")
+    parser.add_argument(
+        "--loss-space",
+        choices=("linear", "log", "inverse"),
+        default=None,
+        help="override depth.loss_space for the controlled O05 loss-parameterization ablation",
+    )
     parser.add_argument(
         "--max-train-batches",
         type=int,
@@ -277,6 +286,8 @@ def main():
         cfg.setdefault("depth", {})["dpt_variant"] = str(args.dpt_variant)
     if args.dpt_pretrained is not None:
         cfg.setdefault("depth", {})["dpt_pretrained"] = str(args.dpt_pretrained)
+    if args.loss_space is not None:
+        cfg.setdefault("depth", {})["loss_space"] = str(args.loss_space)
     training, depth_cfg = cfg["training"], cfg["depth"]
     if not 1 <= int(training["epochs"]) <= 20:
         raise ValueError("training.epochs must be in [1, 20]")
@@ -285,8 +296,6 @@ def main():
     torch.manual_seed(training["seed"])
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     backbone_cfg = read_yaml(cfg["backbone_config"])
-    if int(depth_cfg["max_events"]) != int(depth_cfg["pretrained_max_events"]):
-        raise ValueError("depth.max_events must equal depth.pretrained_max_events")
     backbone, neck = build_backbone(
         backbone_cfg,
         cfg.get("pretrained_backbone"),
@@ -340,6 +349,11 @@ def main():
             parameter.numel()
             for parameter in model.spatial_adapter.readout_bottleneck.parameters()
         ),
+        "adapter_latent_readout": sum(
+            parameter.numel()
+            for name, parameter in model.spatial_adapter.named_parameters()
+            if name.startswith(("latent_query", "latent_pool", "latent_projection"))
+        ),
         "dpt": sum(parameter.numel() for parameter in model.dpt_head.parameters()),
     }
     print("parameter counts:", module_counts)
@@ -347,7 +361,6 @@ def main():
         cfg["dataset"]["root"],
         cfg["dataset"]["train_sequences"],
         event_window_ms=depth_cfg["event_window_ms"],
-        max_events=depth_cfg["max_events"],
         min_events=depth_cfg["min_events"],
         frame_stride=cfg["dataset"]["train_frame_stride"],
         min_depth=depth_cfg["min_depth"],
@@ -358,7 +371,6 @@ def main():
         cfg["dataset"]["root"],
         cfg["dataset"]["val_sequences"],
         event_window_ms=depth_cfg["event_window_ms"],
-        max_events=depth_cfg["max_events"],
         min_events=depth_cfg["min_events"],
         frame_stride=cfg["dataset"]["val_frame_stride"],
         min_depth=depth_cfg["min_depth"],
@@ -401,6 +413,9 @@ def main():
                     batch.depth,
                     batch.valid,
                     gradient_weight=depth_cfg["gradient_weight"],
+                    loss_space=depth_cfg.get("loss_space", "linear"),
+                    min_depth=depth_cfg["min_depth"],
+                    max_depth=depth_cfg["max_depth"],
                 )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(

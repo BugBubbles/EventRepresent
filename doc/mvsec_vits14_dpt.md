@@ -1,114 +1,49 @@
 # MVSEC depth with DINOv2 ViT-S/14 KITTI DPT
 
-The downstream depth stack now supports both the historical ViT-L/14 KITTI DPT
-head and the smaller ViT-S/14 KITTI DPT head. Existing configs remain ViT-L/14
-unless `depth.dpt_variant: vits14` is explicitly selected.
+The current event-depth stack supports ViT-L/14 and ViT-S/14 KITTI DPT decoder checkpoints through
+the same native P2/P4/P8/P16 event-pyramid interface. There are no historical Experiment-3 configs
+or legacy runners.
 
-## ViT-S configuration
+## Current ViT-S configuration
 
-Expected checkpoint path:
+Use:
+
+```text
+configs/mvsec_depth_m_vits14.yaml
+```
+
+Expected official decoder checkpoint:
 
 ```text
 pretrained/dinov2_vits14_kitti_dpt_head.pth
 ```
 
-ViT-S uses a 384-wide DINO interface and reassembly channels
-`48/96/192/384`. The native P2/P4/P8/P16 spatial geometry is unchanged; the M
-adapter changes from `96 -> 192 -> 1024` to `96 -> 192 -> 384`.
-
-Ready-to-run config:
+Run:
 
 ```bash
 python train_mvsec_depth.py --config configs/mvsec_depth_m_vits14.yaml
 ```
 
-Equivalent CLI override:
+Or override the M ViT-L configuration explicitly:
 
 ```bash
 python train_mvsec_depth.py \
   --config configs/mvsec_depth_m.yaml \
   --dpt-variant vits14 \
-  --dpt-pretrained pretrained/dinov2_vits14_kitti_dpt_head.pth
+  --dpt-pretrained /path/to/dinov2_vits14_kitti_dpt_head.pth
 ```
 
-The loader validates feature width and all four reassembly widths before strict
-loading. ViT-S and ViT-L checkpoints therefore cannot be silently crossed.
+ViT-S uses feature width 384 and reassembly channels `48/96/192/384`; ViT-L uses feature width
+1024 and `128/256/512/1024`. `load_kitti_dpt_head()` validates those dimensions and strict-loads the
+56 decoder tensors, so a ViT-S checkpoint cannot be loaded into a ViT-L head or vice versa.
 
-Expected DPT decoder parameter counts:
+The DPT forward path is current-only: it requires explicit native `spatial_shapes` and four readout
+tokens. The readout tokens come from attention pooling of the four within-window event-backbone
+latent sets.
 
-- ViT-L/14: `34,190,017`
-- ViT-S/14: `13,961,377`
-
-For M with `adapter_hidden_channels=192` and readout bottleneck 128, the ViT-S
-adapter has `470,528` parameters.
-
-## Smoke tests
-
-Fast S-backbone smoke:
+Run the focused CPU/reference tests with:
 
 ```bash
 EVENT_SSL_DISABLE_CUDA_EXT=1 PYTHONPATH=. \
-python scripts/smoke_vits14_dpt.py
+pytest -q tests/test_dpt_native_pyramid.py tests/test_mvsec_depth_upgrades.py
 ```
-
-M-backbone smoke matching the Experiment-3 interface:
-
-```bash
-EVENT_SSL_DISABLE_CUDA_EXT=1 PYTHONPATH=. \
-python scripts/smoke_vits14_dpt.py \
-  --backbone-config configs/backbone_m.yaml \
-  --adapter-hidden-channels 192
-```
-
-Controlled aggressive-LR pair:
-
-```text
-configs/ablation/experiment3/mvsec_exp3_vits14_10k.yaml
-configs/ablation/experiment3/mvsec_exp3_vits14_random.yaml
-```
-
-## Experiment-3 multi-GPU one-command runner
-
-Use the shell wrapper to run the controlled ViT-S/14 pair concurrently:
-
-```bash
-./scripts/run_mvsec_experiment3_vits14.sh --overwrite --gpus 0,1
-```
-
-GPU mapping for the default pair is:
-
-```text
-GPU 0 -> vits14_aggressive / pretrained_10k
-GPU 1 -> vits14_aggressive / random
-```
-
-The runner follows the Experiment-2 conventions: it writes generated effective
-configs under the report directory, isolates every child with one
-`CUDA_VISIBLE_DEVICES` entry, terminates sibling jobs if any child fails, checks
-the TESPEC global step and strict-loads the ViT-S DPT checkpoint before launch,
-then validates every produced `best.ckpt` before full-validation evaluation.
-
-For a pipeline smoke on the real MVSEC data:
-
-```bash
-./scripts/run_mvsec_experiment3_vits14.sh \
-  --smoke --overwrite --gpus 0,1
-```
-
-For command/config/GPU validation without opening MVSEC:
-
-```bash
-./scripts/run_mvsec_experiment3_vits14.sh --dry-run --gpus 0,1
-```
-
-Multiple independent A/B pairs can be launched in the same command. Each seed
-uses two GPUs and receives unique run names:
-
-```bash
-./scripts/run_mvsec_experiment3_vits14.sh \
-  --seeds 3407,3417 --overwrite --gpus 0,1,2,3
-```
-
-This maps `seed3407` pretrained/random to GPUs 0/1 and `seed3417`
-pretrained/random to GPUs 2/3. This is useful for adding replication without
-changing the checked-in default Experiment-3 pair.

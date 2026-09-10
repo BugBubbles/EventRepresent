@@ -1,3 +1,12 @@
+## 2026-08-24 — MVSEC latest-only full-event DGA upgrade
+
+- 按人工审核后的 `MVSEC_depth_framework_issue_tracker.xlsx` 落地 E04/E06/D01/D03/D04/D05/D06/N05/A03/O03/O05：MVSEC 固定 raw-events + raw-depth、下游不再截断窗口事件；DGA 增加逐层可学习 `(x,y,t)` metric、real-neighbor relative attention、group-specific offsets，并将 S/M/L sampling capacity 更新为 `(4,4,1)/(8,12,2)/(8,16,4)`。
+- DPT readout token 改由每层 within-window global latent attention pooling 产生；下游仍是 stateless 单窗口推理。metric depth 输出统一为 `min_depth + ReLU(raw)`；gradient loss 默认权重改为 `0.1`。
+- 增加 `linear/log/inverse` 三种 loss-space 的受控短训练 runner：`scripts/run_mvsec_loss_space_ablation.py/.sh`。
+- 按要求取消全部向下兼容：删除旧 DGA checkpoint 迁移、旧 adapter/output 分支、旧 geometry/max_events 下游接口、历史 `configs/legacy`、`configs/ablation`、对应旧 runners/tests/docs，以及未使用的旧 `models/dpt_head/`。当前 SSL checkpoint 必须与对应最新 S/M/L backbone 配置严格同构。
+- 验证：`python -m compileall -q .` 通过；`OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 EVENT_SSL_DISABLE_CUDA_EXT=1 PYTHONPATH=. pytest -q tests` 为 **34 passed, 2 skipped**（两项 CUDA-only）；最新 M TESPEC synthetic forward/backward 通过；最新 M + ViT-S DPT 在 synthetic raw-MVSEC 上完成 1 train batch + 1 val batch、保存 best/last checkpoint，并通过 standalone/shared evaluation。当前容器 `torch.cuda.is_available()==False`，因此 CUDA extension 仍需训练服务器运行 `tests/test_cuda_ops.py`。
+- 最新参数规模（backbone+neck）：S `1,081,984`，M `2,811,932`，L `8,741,064`；sampling 分别为 `(d,l,groups)=(4,4,1)/(8,12,2)/(8,16,4)`。
+
 # Project modification record
 
 ## 2026-08-24：Experiment 3 ViT-S/14 多卡一键 runner
@@ -602,3 +611,70 @@ run name，避免 smoke 覆盖正式实验。standalone evaluator 的 legacy str
 - 完整 `pytest -q tests` 在既有 `tests/test_pretrain_ddp_bookkeeping.py` Gloo multiprocessing 用例处超时；该文件单独运行 30 秒同样超时，与 `record.md` 已记录的容器级偶发/持续 Gloo spawn 挂起一致；
 - 使用临时 TESPEC metadata checkpoint 与 DPT placeholder 做 Experiment-2 `--smoke --overwrite --dry-run --gpus 2,3,4,5`：通过，映射为 conservative/10k->2、conservative/random->3、aggressive/10k->4、aggressive/random->5，且 smoke run 自动添加 `_smoke`；
 - 当前交付环境仍为 CPU-only，未运行真实 MVSEC、CUDA KD extension 或四卡训练，因此最终 GPU smoke 必须在用户服务器执行。
+
+## 2026-08-24：按 MVSEC issue tracker 落地 stateless 全事件流 DGA 深度改造
+
+本轮只实现用户在 `MVSEC_depth_framework_issue_tracker.xlsx` 最后一列明确标记为“修改”的
+E04、E06、D01、D03、D04、D05、D06、N05、A03、O03、O05；明确“不修改”的评估协议、
+RMSNorm、DPT resize、低 LR、batch size、multiscale GT 等项目保持现状。研究硬约束继续为：
+**stateless 单次前向、全 raw-event DGA、无 recurrent state、无 voxel/temporal grid/bin**。
+
+### 数据与几何
+
+- `data/mvsec_depth.py` 增加显式 `geometry="raw"` 契约；主 MVSEC 配置继续使用 raw event +
+  `depth_image_raw`，错误的 rectified 请求直接报错，避免坐标系静默混用（E04）。
+- active MVSEC 配置将 `depth.max_events` 设为 `null`，标准训练/评估路径不再对单窗口事件
+  做 `np.linspace` 截断，保留窗口内全部事件（E06）。历史/debug 有限 cap 仍可显式配置。
+- 因 all-event 会增加局部聚合内存，DGA 改为按 query chunk 处理邻居张量；不会把事件先
+  栅格化或分 temporal bin。
+
+### DGA 几何与 sampling
+
+- 每个 DGA layer 新增独立可学习 `(x,y,t)` metric scale，初始化为 1，并按配置上下界约束；
+  用于局部 relative distance/kernel（D01）。
+- KD 邻居不再先被 radial kernel 直接平均：每个真实 neighbor 保留到 learned aggregation，
+  同时编码 `neighbor-sample` 与 `neighbor-center` 两组三维相对坐标；radial kernel 保留为
+  attention prior，新 score/value residual 分支 zero-init（D03/D04）。
+- S/M/L sampling capacity 改为 S=`d4/l4/groups1`、M=`d8/l12/groups2`、
+  L=`d8/l16/groups4`；group-specific residual offset 允许不同 head group 学不同采样几何
+  （D05/D06）。
+- 新增旧 checkpoint 迁移：历史 d=4 offset 的四组参数复制到新 d=8 对应 sampling corner，
+  新 sampling rows 与 group residual offset 保持零初始化；其它未知 shape mismatch 仍严格报错。
+- 当前实际构建 backbone 参数量：S **622,940**，M **1,864,984**，L **6,230,388**。
+
+### Depth interface / loss
+
+- active depth config 使用 `depth.readout_source: latent`：P2/P4/P8/P16 spatial feature 路径不变，
+  DPT readout token 改由当前窗口四层 `latent_features` attention-pool 后投影得到；不使用跨帧
+  recurrent state（N05）。
+- 新训练使用 `depth.output_activation: relu` 的原生 metric-depth 参数化；历史 checkpoint 若
+  无该 metadata，standalone evaluator 仍按旧 Softplus 语义加载（A03）。
+- active config 的 `gradient_weight` 从 1.0 改为 **0.1**（O03）。
+- `losses/depth.py` 与训练 CLI 支持 `linear/log/inverse` 三种 **loss space**；三者模型输出均
+  保持 metric depth，验证指标始终在 meter space 计算（O05）。
+- 新增 `scripts/run_mvsec_loss_space_ablation.py/.sh`：默认三 GPU 并发运行
+  linear/log/inverse、3 epoch，并汇总 `comparison.csv` / `summary.json`；支持
+  `--smoke`、`--dry-run`、`--skip-training`。
+
+### 回归测试与交付环境
+
+新增 `tests/test_mvsec_depth_upgrades.py`，覆盖 all-event raw dataset、非 raw geometry 拒绝、
+learnable DGA metric/group/neighbor branches 梯度、新 S/M/L sampling 配置、旧 d=4 checkpoint
+到新 M d=8 的 offset 迁移、latent readout、native ReLU metric-depth 解码、三种 loss space、
+loss-space runner 配置控制。
+
+当前交付环境为 **CPU-only**，因此没有声称完成 CUDA extension / 4090 实测。已完成：
+
+- `python -m compileall -q .`：通过；
+- `scripts/test_bottleneck_adapter.sh` CPU/reference 回归：**49 passed, 3 skipped**；
+- 新增升级测试：**9 passed**；
+- pretraining + backbone reference 回归：**10 passed**；
+- MVSEC/DPT/ablation 定向回归：**17 passed, 1 skipped**；
+- synthetic MVSEC 一步端到端训练/验证：真实执行
+  `Dataset -> KD-tree/DGA(d8,l12,groups2) -> neck -> latent readout -> DPT -> log loss -> backward -> optimizer -> validation -> checkpoint`，通过；
+- loss-space runner 三分支 `--dry-run`：linear->GPU0、log->GPU1、inverse->GPU2，命令生成通过。
+
+完整 `pytest -q tests` 在已记录的 `tests/test_pretrain_ddp_bookkeeping.py` Gloo multiprocessing
+容器级挂起处会超时；仓库提供的稳定 smoke wrapper 默认排除该独立预训练 DDP bookkeeping
+用例，和此前记录保持一致。由于本轮修改了 DGA Python 路径，正式长训练前仍需在 CUDA 主机
+执行 CUDA KD-query / one-step GPU smoke；`l` 最大为 16，未超过现有 CUDA 查询上限。

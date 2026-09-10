@@ -42,7 +42,7 @@ def main():
     depth, dataset_cfg, training = configuration["depth"], configuration["dataset"], configuration["training"]
     dataset = MVSECDepthDataset(
         dataset_cfg["root"], dataset_cfg["val_sequences"], event_window_ms=depth["event_window_ms"],
-        max_events=depth["max_events"], min_events=depth["min_events"],
+        min_events=depth["min_events"],
         frame_stride=dataset_cfg["val_frame_stride"], min_depth=depth["min_depth"], max_depth=depth["max_depth"],
         sensor_hw=dataset_cfg.get("sensor_hw", (260, 346)),
     )
@@ -61,7 +61,10 @@ def main():
                                             encoded.visible_coords_pixel[:, :2], encoded.event_ptr)
                 for total, adapter in zip(totals, adapters):
                     tokens, readout_tokens, spatial_shapes = adapter(
-                        pyramid, batch.sensor_hw, model.patch_size
+                        pyramid,
+                        batch.sensor_hw,
+                        model.patch_size,
+                        latent_pyramid=encoded.latent_features,
                     )
                     prediction = model.dpt_head(
                         tokens,
@@ -72,7 +75,7 @@ def main():
                         prediction, size=(int(batch.sensor_hw[:, 0].max()), int(batch.sensor_hw[:, 1].max())),
                         mode="bilinear", align_corners=False,
                     )
-                    prediction = model.min_depth + functional.softplus(prediction)
+                    prediction = model.decode_metric_depth(prediction)
                     merge_depth_metric_sums(total, depth_metric_sums(
                         prediction, batch.depth, batch.valid, depth["min_depth"], depth["max_depth"]
                     ))

@@ -1,12 +1,14 @@
-"""Frozen SSL event backbone plus the supplied KITTI DPT depth decoder."""
-
+"""Raw-event SSL backbone plus KITTI DPT decoder for MVSEC metric depth."""
 from __future__ import annotations
+
 from contextlib import contextmanager
 from pathlib import Path
+
 import numpy as np
 import torch
 from torch import nn
 import torch.nn.functional as functional
+
 from .event_backbone import EventBackbone
 from .kitti_dpt import KittiDPTHead, resolve_kitti_dpt_spec
 from .pyramid_neck import SpatialPyramidNeck
@@ -24,12 +26,11 @@ def _seeded_cpu_initialization(seed):
 
 
 class DPTSpatialAdapter(nn.Module):
-    """Map native P2/P4/P8/P16 maps to a configured DPT token interface.
+    """Adapt P2/P4/P8/P16 maps and current-window latents to DPT tokens.
 
-    Spatial resolution is preserved. Each level emits one learned global
-    readout token with the same width as the selected DINOv2 DPT checkpoint
-    (1024 for ViT-L/14, 384 for ViT-S/14). The readout transform is shared
-    across all four pyramid levels and uses a low-dimensional bottleneck.
+    The latest architecture always uses the backbone's four within-window latent
+    sets to form DPT readout tokens. There is no spatial-mean or legacy readout
+    branch.
     """
 
     def __init__(
@@ -38,6 +39,7 @@ class DPTSpatialAdapter(nn.Module):
         out_channels=1024,
         hidden_channels=256,
         readout_bottleneck_channels=128,
+        latent_channels=None,
     ):
         super().__init__()
         hidden_channels = int(hidden_channels)
@@ -46,6 +48,12 @@ class DPTSpatialAdapter(nn.Module):
             raise ValueError("hidden_channels must be a positive multiple of 32")
         if readout_bottleneck_channels <= 0:
             raise ValueError("readout_bottleneck_channels must be positive")
+        if latent_channels is None:
+            raise ValueError("latent_channels is required")
+        latent_channels = int(latent_channels)
+        if latent_channels <= 0 or latent_channels % 8:
+            raise ValueError("latent_channels must be a positive multiple of 8")
+
         self.layers = nn.ModuleList(
             [
                 nn.Sequential(
@@ -57,79 +65,56 @@ class DPTSpatialAdapter(nn.Module):
                 for _ in range(4)
             ]
         )
-        # One shared readout mapper is reused for P2/P4/P8/P16. Pooling is
-        # parameter-free; the only readout parameters are the two bottleneck
-        # projections below (feature_dim->bottleneck->feature_dim).
         self.readout_bottleneck = nn.Sequential(
             nn.Linear(out_channels, readout_bottleneck_channels),
             nn.GELU(),
             nn.Linear(readout_bottleneck_channels, out_channels),
             nn.GELU(),
         )
+        self.latent_query = nn.Parameter(torch.randn(1, 1, latent_channels) * 0.02)
+        self.latent_pool = nn.MultiheadAttention(
+            latent_channels,
+            num_heads=8,
+            batch_first=True,
+        )
+        self.latent_projection = nn.Sequential(
+            nn.LayerNorm(latent_channels),
+            nn.Linear(latent_channels, out_channels),
+            nn.GELU(),
+        )
 
-    def forward(self, pyramid, sensor_hw=None, patch_size=None):
+    def forward(self, pyramid, sensor_hw=None, patch_size=None, latent_pyramid=None):
         if len(pyramid) != 4:
             raise ValueError(f"expected P2/P4/P8/P16, got {len(pyramid)} levels")
+        if latent_pyramid is None or len(latent_pyramid) != 4:
+            raise ValueError("latent readout requires four backbone latent feature levels")
+
         tokens, readout_tokens, spatial_shapes = [], [], []
-        for features, adapter in zip(pyramid, self.layers):
+        for level, (features, adapter, latent) in enumerate(
+            zip(pyramid, self.layers, latent_pyramid)
+        ):
             adapted = adapter(features)
             spatial_shapes.append(tuple(map(int, adapted.shape[-2:])))
             tokens.append(adapted.flatten(2).transpose(1, 2))
-            pooled = adapted.mean(dim=(-2, -1))
+            if latent.ndim != 3:
+                raise ValueError(
+                    f"latent level {level} must be [B,T,C], got {tuple(latent.shape)}"
+                )
+            query = self.latent_query.expand(latent.shape[0], -1, -1)
+            pooled = self.latent_pool(
+                query,
+                latent,
+                latent,
+                need_weights=False,
+            )[0][:, 0]
+            pooled = self.latent_projection(pooled)
             readout_tokens.append(self.readout_bottleneck(pooled))
         return tokens, readout_tokens, spatial_shapes
 
 
-class LegacyDPTSpatialAdapter(nn.Module):
-    """Historical native-pyramid adapter with four independent readouts.
-
-    This class exists only for exact evaluation of checkpoints created before
-    the shared readout bottleneck migration. New training must use
-    :class:`DPTSpatialAdapter`.
-    """
-
-    def __init__(self, in_channels=128, out_channels=1024, hidden_channels=256):
-        super().__init__()
-        hidden_channels = int(hidden_channels)
-        if hidden_channels <= 0 or hidden_channels % 32:
-            raise ValueError("hidden_channels must be a positive multiple of 32")
-        self.layers = nn.ModuleList(
-            [
-                nn.Sequential(
-                    nn.Conv2d(in_channels, hidden_channels, 1, bias=False),
-                    nn.GroupNorm(32, hidden_channels),
-                    nn.GELU(),
-                    nn.Conv2d(hidden_channels, out_channels, 1),
-                )
-                for _ in range(4)
-            ]
-        )
-        # Historical key layout is readout.{0..3}.2.{weight,bias}.
-        self.readout = nn.ModuleList(
-            [
-                nn.Sequential(
-                    nn.AdaptiveAvgPool2d(1),
-                    nn.Flatten(1),
-                    nn.Linear(out_channels, out_channels),
-                    nn.GELU(),
-                )
-                for _ in range(4)
-            ]
-        )
-
-    def forward(self, pyramid, sensor_hw=None, patch_size=None):
-        if len(pyramid) != 4:
-            raise ValueError(f"expected P2/P4/P8/P16, got {len(pyramid)} levels")
-        tokens, readout_tokens, spatial_shapes = [], [], []
-        for features, adapter, readout in zip(pyramid, self.layers, self.readout):
-            adapted = adapter(features)
-            spatial_shapes.append(tuple(map(int, adapted.shape[-2:])))
-            tokens.append(adapted.flatten(2).transpose(1, 2))
-            readout_tokens.append(readout(adapted))
-        return tokens, readout_tokens, spatial_shapes
-
-
 class EventDepthModel(nn.Module):
+    """Stateless per-window raw-event metric-depth model."""
+
     def __init__(
         self,
         backbone: EventBackbone,
@@ -156,9 +141,8 @@ class EventDepthModel(nn.Module):
                 in_channels=backbone.dim,
                 out_channels=self.dpt_feature_dim,
                 hidden_channels=int(adapter_hidden_channels),
-                readout_bottleneck_channels=int(
-                    adapter_readout_bottleneck_channels
-                ),
+                readout_bottleneck_channels=int(adapter_readout_bottleneck_channels),
+                latent_channels=backbone.dim,
             )
         with _seeded_cpu_initialization(dpt_initialization_seed):
             self.dpt_head = KittiDPTHead(self.dpt_variant)
@@ -170,9 +154,6 @@ class EventDepthModel(nn.Module):
                 raise ValueError("dpt_trainable_tail must be in [0, 5]")
             self.dpt_head.requires_grad_(False)
             if self.dpt_trainable_tail:
-                # Five parameterized stages ordered from coarse to output. Do
-                # not slice conv_depth.head directly: its ReLUs have no
-                # parameters and made different tail values equivalent.
                 tail_stages = (
                     self.dpt_head.fusion_blocks[-1],
                     self.dpt_head.project,
@@ -182,7 +163,8 @@ class EventDepthModel(nn.Module):
                 )
                 for stage in tail_stages[-self.dpt_trainable_tail:]:
                     stage.requires_grad_(True)
-        self.min_depth, self.max_depth = float(min_depth), float(max_depth)
+        self.min_depth = float(min_depth)
+        self.max_depth = float(max_depth)
 
     def train(self, mode=True):
         super().train(mode)
@@ -203,20 +185,59 @@ class EventDepthModel(nn.Module):
             encoded.event_ptr,
         )
         tokens, readout_tokens, spatial_shapes = self.spatial_adapter(
-            pyramid, sensor_hw, self.patch_size
+            pyramid,
+            sensor_hw,
+            self.patch_size,
+            latent_pyramid=encoded.latent_features,
         )
-        depth = self.dpt_head(
+        raw_depth = self.dpt_head(
             tokens,
             spatial_shapes=spatial_shapes,
             readout_tokens=readout_tokens,
         )
-        depth = functional.interpolate(
-            depth,
+        raw_depth = functional.interpolate(
+            raw_depth,
             size=(int(sensor_hw[:, 0].max()), int(sensor_hw[:, 1].max())),
             mode="bilinear",
             align_corners=False,
         )
-        return self.min_depth + functional.softplus(depth)
+        return self.decode_metric_depth(raw_depth)
+
+    def decode_metric_depth(self, raw_depth):
+        """Official KITTI-DPT metric parameterization used by this project."""
+        return self.min_depth + functional.relu(raw_depth)
+
+
+def _load_ssl_checkpoint(path):
+    safe = [
+        np.core.multiarray.scalar,
+        np.core.multiarray._reconstruct,
+        np.ndarray,
+        np.dtype,
+    ]
+    if hasattr(np, "dtypes"):
+        safe.extend(
+            getattr(np.dtypes, name)
+            for name in dir(np.dtypes)
+            if name.endswith("DType")
+        )
+    with torch.serialization.safe_globals(safe):
+        checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    state = checkpoint.get("model")
+    if not isinstance(state, dict):
+        raise RuntimeError("SSL checkpoint must contain model weights")
+    return state
+
+
+def _strict_component_state(state, prefix):
+    component = {
+        name.removeprefix(prefix): value
+        for name, value in state.items()
+        if name.startswith(prefix)
+    }
+    if not component:
+        raise RuntimeError(f"SSL checkpoint contains no {prefix.rstrip('.')} weights")
+    return component
 
 
 def build_backbone(
@@ -226,12 +247,12 @@ def build_backbone(
     pretrained_components=("backbone", "neck"),
     initialization_seed=None,
 ):
+    """Build the latest backbone/neck and strict-load only same-architecture SSL weights."""
     pretrained_components = set(pretrained_components or ())
     invalid_components = pretrained_components - {"backbone", "neck"}
     if invalid_components:
-        raise ValueError(
-            f"unsupported pretrained components: {sorted(invalid_components)}"
-        )
+        raise ValueError(f"unsupported pretrained components: {sorted(invalid_components)}")
+
     model = backbone_config["model"]
     with _seeded_cpu_initialization(initialization_seed):
         backbone = EventBackbone(
@@ -244,75 +265,23 @@ def build_backbone(
             stochastic_depth_max=model.get("stochastic_depth_max", 0.0),
         )
         neck = SpatialPyramidNeck(model["embed_dim"])
+
     if ssl_checkpoint is None:
         if pretrained_components:
-            raise ValueError(
-                "pretrained_components must be empty when ssl_checkpoint is null"
-            )
-        state = None
+            raise ValueError("pretrained_components must be empty when ssl_checkpoint is null")
     else:
-        safe = [
-            np.core.multiarray.scalar,
-            np.core.multiarray._reconstruct,
-            np.ndarray,
-            np.dtype,
-        ]
-        if hasattr(np, "dtypes"):
-            safe.extend(
-                getattr(np.dtypes, name)
-                for name in dir(np.dtypes)
-                if name.endswith("DType")
+        state = _load_ssl_checkpoint(ssl_checkpoint)
+        if "backbone" in pretrained_components:
+            backbone.load_state_dict(
+                _strict_component_state(state, "backbone."),
+                strict=True,
             )
-        with torch.serialization.safe_globals(safe):
-            checkpoint = torch.load(
-                ssl_checkpoint, map_location="cpu", weights_only=True
+        if "neck" in pretrained_components:
+            neck.load_state_dict(
+                _strict_component_state(state, "neck."),
+                strict=True,
             )
-        state = checkpoint.get("model")
-        if not isinstance(state, dict):
-            raise RuntimeError("SSL checkpoint must contain model weights")
-    if "backbone" in pretrained_components:
-        backbone_weights = {
-            name.removeprefix("backbone."): value
-            for name, value in state.items()
-            if name.startswith("backbone.")
-        }
-        missing, unexpected = backbone.load_state_dict(backbone_weights, strict=False)
-        if missing or unexpected:
-            raise RuntimeError(
-                "SSL backbone checkpoint mismatch; "
-                f"missing={missing}, unexpected={unexpected}"
-            )
-    if "neck" in pretrained_components:
-        neck_weights = {
-            name.removeprefix("neck."): value
-            for name, value in state.items()
-            if name.startswith("neck.")
-        }
-        legacy_neck = any(name.startswith("stem.0.a.") for name in neck_weights)
-        if legacy_neck:
-            # The historical neck used the same stem tensors under ``a`` and
-            # contained a motion branch that was later removed.  RMSNorm is a
-            # new identity-initialized output stage, so it has no legacy tensor.
-            neck_weights = {
-                name.replace(".a.", ".residual."): value
-                for name, value in neck_weights.items()
-                if not name.startswith("motion.")
-            }
-        missing, unexpected = neck.load_state_dict(neck_weights, strict=False)
-        allowed_missing = (
-            {f"output_norm.{index}.scale" for index in range(len(neck.output_norm))}
-            if legacy_neck else set()
-        )
-        if set(missing) != allowed_missing or unexpected:
-            raise RuntimeError(
-                "SSL neck checkpoint mismatch; "
-                f"missing={missing}, unexpected={unexpected}"
-            )
-        if legacy_neck:
-            print(
-                "migrated legacy SSL neck: stem.a -> stem.residual; "
-                "discarded removed motion branch; initialized output RMSNorm to identity"
-            )
+
     if frozen:
         backbone.requires_grad_(False)
         backbone.eval()
@@ -320,13 +289,12 @@ def build_backbone(
         neck.eval()
     return backbone, neck
 
+
 def load_kitti_dpt_head(head, path):
     """Strict-load a supported DINOv2 ViT-S/14 or ViT-L/14 KITTI DPT head."""
     checkpoint_path = Path(path)
     if not checkpoint_path.is_file():
-        raise FileNotFoundError(
-            f"DPT head checkpoint does not exist: {checkpoint_path}"
-        )
+        raise FileNotFoundError(f"DPT head checkpoint does not exist: {checkpoint_path}")
     safe = [np.core.multiarray.scalar, np.dtype]
     if hasattr(np, "dtypes") and hasattr(np.dtypes, "Float32DType"):
         safe.append(np.dtypes.Float32DType)
@@ -337,7 +305,7 @@ def load_kitti_dpt_head(head, path):
         raise RuntimeError("expected a checkpoint with a state_dict mapping")
     prefix = "decode_head."
     weights = {
-        name[len(prefix) :]: value
+        name[len(prefix):]: value
         for name, value in state.items()
         if name.startswith(prefix)
     }
@@ -357,8 +325,7 @@ def load_kitti_dpt_head(head, path):
     if checkpoint_feature_dim != expected_feature_dim or checkpoint_channels != expected_channels:
         raise RuntimeError(
             "DPT checkpoint/model variant mismatch: "
-            f"checkpoint feature_dim={checkpoint_feature_dim}, "
-            f"reassemble_channels={checkpoint_channels}; "
+            f"checkpoint feature_dim={checkpoint_feature_dim}, reassemble_channels={checkpoint_channels}; "
             f"model variant={head.variant!r}, feature_dim={expected_feature_dim}, "
             f"reassemble_channels={expected_channels}"
         )

@@ -73,7 +73,12 @@ class EventBackbone(nn.Module):
         sampling_parameters = {
             parameter_name: sampling.get(parameter_name, default_value)
             for parameter_name, default_value in dict(
-                d=8, l=8,
+                d=8,
+                l=8,
+                groups=1,
+                query_chunk_size=1024,
+                metric_scale_min=0.5,
+                metric_scale_max=2.0,
                 base_radius=[0.02, 0.04, 0.08, 0.12],
                 delta_radius=[0.03, 0.06, 0.12, 0.2],
                 support_radius=[0.06, 0.12, 0.24, 0.4],
@@ -86,8 +91,16 @@ class EventBackbone(nn.Module):
         )
         for stage in range(4):
             cfg = dict(
-                d=sampling_parameters["d"], l=sampling_parameters["l"], base=sampling_parameters["base_radius"][stage], delta=sampling_parameters["delta_radius"][stage], support=sampling_parameters["support_radius"][stage], sigma=sampling_parameters["sigma"][stage],
-                dropout=dropout,
+                d=sampling_parameters["d"],
+                l=sampling_parameters["l"],
+                groups=sampling_parameters["groups"],
+                query_chunk_size=sampling_parameters["query_chunk_size"],
+                metric_scale_min=sampling_parameters["metric_scale_min"],
+                metric_scale_max=sampling_parameters["metric_scale_max"],
+                base=sampling_parameters["base_radius"][stage],
+                delta=sampling_parameters["delta_radius"][stage],
+                support=sampling_parameters["support_radius"][stage],
+                sigma=sampling_parameters["sigma"][stage],
             )
             for layer_in_stage in range(layers_per_stage):
                 layer_index = stage * layers_per_stage + layer_in_stage
